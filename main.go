@@ -60,13 +60,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Derive hosts from alert labels and create them on demand
-	resolver, errResolver := hosts.NewResolver(cfg.HostLabels, cfg.HostLabelSeparator, cfg.HostNamePrefix, cfg.HostMappingFile)
-	if errResolver != nil {
-		logger.Error("Could not load host mapping", "component", "main", "error", errResolver.Error())
-		os.Exit(1)
-	}
-
 	// Create a central context to propagate a shutdown
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -76,60 +69,41 @@ func main() {
 
 	logger.Info("Starting alertmanager-icinga-bridge", "version", version, "commit", commit, "component", "main")
 
-	hostManager := hosts.NewManager(hosts.ManagerConfig{
-		ID:           cfg.ID,
-		Templates:    cfg.HostTemplates,
-		CheckCommand: cfg.HostCheckCommand,
-		Zone:         cfg.HostZone,
-		StaticVars:   cfg.StaticHostVars,
-		CacheTTL:     cfg.HostCacheTTL,
+	// The cluster and project hosts, read from Icinga
+	inventory := hosts.NewInventory(hosts.Config{
+		ClusterLabel: cfg.ClusterLabel,
+		ProjectLabel: cfg.ProjectLabel,
 	}, icingaClient, logger)
 
-	if resolver.Enabled() {
-		logger.Info("Deriving hosts from alert labels", "component", "main", "labels", cfg.HostLabels, "mapping", cfg.HostMappingFile)
-	}
+	go inventory.Run(ctx, cfg.HostRefreshInterval)
+	go refreshOnHangup(ctx, logger, inventory)
 
 	// Create and start the Service Garbage Collector
-	garbagecol := gc.NewGarbageCollector(cfg, logger, icingaClient).WithHostCache(hostManager)
+	garbagecol := gc.NewGarbageCollector(cfg, logger, icingaClient)
 	garbagecol.Start(ctx)
 
 	// Create and start the API Listener
-	listener := api.NewListener(cfg, logger, icingaClient).WithHosts(resolver, hostManager)
+	listener := api.NewListener(cfg, logger, icingaClient).WithInventory(inventory)
 
-	reloaders := []reloader{}
-	if resolver.Path() != "" {
-		reloaders = append(reloaders, resolver)
-	}
+	// Poll the Alertmanagers of the cluster hosts and reconcile Icinga with their active alerts
+	alertmanagers := &poller.AlertmanagerClient{HTTP: &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: cfg.PollTLSConfig},
+	}}
 
-	// Poll Alertmanagers and reconcile Icinga with their active alerts
-	if cfg.AlertmanagersFile != "" {
-		alertmanagers := &poller.AlertmanagerClient{HTTP: &http.Client{
-			Timeout:   20 * time.Second,
-			Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: cfg.PollTLSConfig},
-		}}
+	poll := poller.New(poller.Config{
+		ID:               cfg.ID,
+		ClusterLabel:     cfg.ClusterLabel,
+		Interval:         cfg.PollInterval,
+		Filter:           cfg.PollFilter,
+		Receiver:         cfg.PollReceiver,
+		ResolveAfter:     cfg.PollResolveAfter,
+		SyncSilences:     cfg.PollSilences,
+		Concurrency:      cfg.PollConcurrency,
+		ServiceTemplates: cfg.IcingaTemplates,
+	}, alertmanagers, listener, icingaClient, inventory, logger)
 
-		poll, errPoller := poller.New(poller.Config{
-			ID:               cfg.ID,
-			Path:             cfg.AlertmanagersFile,
-			Interval:         cfg.PollInterval,
-			Filter:           cfg.PollFilter,
-			Receiver:         cfg.PollReceiver,
-			ResolveAfter:     cfg.PollResolveAfter,
-			SyncSilences:     cfg.PollSilences,
-			Concurrency:      cfg.PollConcurrency,
-			ServiceTemplates: cfg.IcingaTemplates,
-		}, alertmanagers, listener, icingaClient, logger)
-		if errPoller != nil {
-			logger.Error("Could not load Alertmanagers to poll", "component", "main", "error", errPoller.Error())
-			os.Exit(1) //nolint: gocritic
-		}
-
-		reloaders = append(reloaders, poll)
-
-		go poll.Run(ctx)
-	}
-
-	go reloadOnHangup(ctx, logger, reloaders)
+	go poll.Run(ctx)
 
 	//nolint: noinlineerr
 	if err := listener.Run(ctx); err != nil {
@@ -139,14 +113,8 @@ func main() {
 	}
 }
 
-// reloader is a configuration file that can be re-read
-type reloader interface {
-	Reload() error
-	Path() string
-}
-
-// reloadOnHangup re-reads the host mapping and Alertmanagers files whenever the process receives SIGHUP
-func reloadOnHangup(ctx context.Context, logger *slog.Logger, reloaders []reloader) {
+// refreshOnHangup re-reads the hosts from Icinga whenever the process receives SIGHUP
+func refreshOnHangup(ctx context.Context, logger *slog.Logger, inventory *hosts.Inventory) {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 
@@ -157,19 +125,8 @@ func reloadOnHangup(ctx context.Context, logger *slog.Logger, reloaders []reload
 		case <-ctx.Done():
 			return
 		case <-hup:
-			if len(reloaders) == 0 {
-				logger.Info("Received SIGHUP, but there are no files to reload", "component", "main")
-			}
-
-			for _, r := range reloaders {
-				errReload := r.Reload()
-				if errReload != nil {
-					logger.Error("Could not reload, keeping the previous configuration", "component", "main", "file", r.Path(), "error", errReload.Error())
-					continue
-				}
-
-				logger.Info("Reloaded", "component", "main", "file", r.Path())
-			}
+			logger.Info("Received SIGHUP, reading the hosts from Icinga", "component", "main")
+			inventory.Trigger()
 		}
 	}
 }

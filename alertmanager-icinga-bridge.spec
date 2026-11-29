@@ -34,12 +34,12 @@ export GOSUMDB="${GOSUMDB:-sum.golang.org}" \
 if [ -d vendor ]; then export GOFLAGS="-mod=vendor -trimpath"; else export GOFLAGS="-mod=readonly -trimpath"; fi
 
 Name:           alertmanager-icinga-bridge
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Bridge from Prometheus Alertmanager webhooks to Icinga 2
 
 # The bridge is BSD-3-Clause, internal/icinga2 is Apache-2.0;
-# linked in: kong (MIT), go.yaml.in/yaml (Apache-2.0 AND MIT)
+# linked in: kong (MIT)
 License:        BSD-3-Clause AND Apache-2.0 AND MIT
 URL:            https://github.com/NETWAYS/alertmanager-icinga-bridge
 Source0:        %{name}-%{version}.tar.gz
@@ -95,21 +95,6 @@ install -D -m 0644 packaging/systemd/%{service}.service %{buildroot}%{_unitdir}/
 install -D -m 0644 packaging/systemd/%{service}.sysusers %{buildroot}%{_sysusersdir}/%{name}.conf
 install -d -m 0750 %{buildroot}%{_sysconfdir}/%{name}
 install -m 0600 packaging/systemd/%{service}.environment %{buildroot}%{_sysconfdir}/%{name}/environment
-cat > %{buildroot}%{_sysconfdir}/%{name}/host-mapping.yml <<'MAPPING'
-# Host mapping, used when ALERTMANAGER_ICINGA_BRIDGE_HOST_MAPPING_FILE points here.
-# Reload with `systemctl reload alertmanager-icinga-bridge`.
-# See %{_pkgdocdir}/host-mapping.example.yaml for the format.
-defaults: {}
-labels: {}
-MAPPING
-chmod 0644 %{buildroot}%{_sysconfdir}/%{name}/host-mapping.yml
-cat > %{buildroot}%{_sysconfdir}/%{name}/alertmanagers.yml <<'ALERTMANAGERS'
-# Alertmanagers to poll, used when ALERTMANAGER_ICINGA_BRIDGE_ALERTMANAGERS_FILE points here.
-# Reload with `systemctl reload alertmanager-icinga-bridge`.
-# See %{_pkgdocdir}/alertmanagers.example.yaml for the format.
-alertmanagers: []
-ALERTMANAGERS
-chmod 0644 %{buildroot}%{_sysconfdir}/%{name}/alertmanagers.yml
 
 %pre
 getent group %{name} >/dev/null || groupadd -r %{name}
@@ -121,7 +106,7 @@ exit 0
 %systemd_post %{service}.service
 
 %posttrans
-# Up to 0.2.0 the settings were /etc/sysconfig/%{service} and *.yaml files.
+# Up to 0.2.0 the settings were /etc/sysconfig/%{service}.
 # Edited ones are left as .rpmsave by the upgrade: move them to the new names
 # and keep the new defaults as .rpmnew. The service was already restarted by
 # the old package with the defaults, so restart it again if it runs.
@@ -129,15 +114,12 @@ migrated=
 migrate() {
     [ -f "$1" ] || return 0
     [ -e "$2" ] && cp -p "$2" "$2.rpmnew"
-    sed -e 's#/host-mapping\.yaml#/host-mapping.yml#' -e 's#/alertmanagers\.yaml#/alertmanagers.yml#' \
-        "$1" > "$2.tmp" || { rm -f "$2.tmp"; return 0; }
+    cp -p "$1" "$2.tmp" || { rm -f "$2.tmp"; return 0; }
     chmod --reference="$2.rpmnew" "$2.tmp" 2>/dev/null
     mv -f "$2.tmp" "$2" && rm -f "$1" && migrated=1
     echo "warning: moved $1 to $2" >&2
 }
 migrate %{_sysconfdir}/sysconfig/%{service}.rpmsave %{_sysconfdir}/%{name}/environment
-migrate %{_sysconfdir}/%{name}/host-mapping.yaml.rpmsave %{_sysconfdir}/%{name}/host-mapping.yml
-migrate %{_sysconfdir}/%{name}/alertmanagers.yaml.rpmsave %{_sysconfdir}/%{name}/alertmanagers.yml
 if [ -n "$migrated" ] && [ -d /run/systemd/system ]; then
     systemctl try-restart %{service}.service >/dev/null 2>&1 || :
 fi
@@ -151,16 +133,22 @@ exit 0
 
 %files
 %license LICENSE
-%doc README.md contrib/icinga2-example.conf contrib/host-mapping.example.yaml contrib/alertmanagers.example.yaml
+%doc README.md contrib/icinga2-example.conf
 %{_bindir}/%{name}
 %{_unitdir}/%{service}.service
 %{_sysusersdir}/%{name}.conf
 %config(noreplace) %{_sysconfdir}/%{name}/environment
 %dir %attr(0750,root,%{name}) %{_sysconfdir}/%{name}
-%config(noreplace) %{_sysconfdir}/%{name}/host-mapping.yml
-%config(noreplace) %{_sysconfdir}/%{name}/alertmanagers.yml
 
 %changelog
+* Sun Nov 29 2026 alertmanager-icinga-bridge maintainers - 0.5.0-1
+- Hosts are managed in Icinga: the bridge reads the hosts with
+  vars.cluster (and vars.project, vars.project_id) and only attaches
+  services to them; it no longer creates or removes hosts
+- The Alertmanagers to poll come from vars.alertmanager of the cluster
+  hosts; host-mapping.yml and alertmanagers.yml are gone
+- systemctl reload re-reads the hosts from Icinga
+
 * Fri Nov 27 2026 alertmanager-icinga-bridge maintainers - 0.4.0-1
 - The description annotation is the plugin output (default
   --plugin-output-annotations=description,message)

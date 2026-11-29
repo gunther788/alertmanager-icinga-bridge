@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/NETWAYS/alertmanager-icinga-bridge/internal/api"
+	"github.com/NETWAYS/alertmanager-icinga-bridge/internal/hosts"
 	"github.com/NETWAYS/alertmanager-icinga-bridge/internal/icinga2"
 )
 
@@ -36,7 +37,13 @@ var silenceIDPattern = regexp.MustCompile(`\(silence ([0-9A-Za-z-]+)\)`)
 type Handler interface {
 	PlanAlert(ctx context.Context, alert *api.Alert) (api.Plan, error)
 	ApplyPlan(ctx context.Context, plan api.Plan, alert *api.Alert) error
-	HostForLabels(ctx context.Context, labels map[string]string) (string, bool, error)
+}
+
+// ClusterSource provides the cluster hosts; implemented by hosts.Inventory
+type ClusterSource interface {
+	Loaded() bool
+	Ready() <-chan struct{}
+	Clusters() []hosts.Cluster
 }
 
 // IcingaClient is the part of the Icinga client the poller needs
@@ -54,8 +61,8 @@ type IcingaClient interface {
 type Config struct {
 	// ID of the bridge instance
 	ID string
-	// Path of the targets file
-	Path string
+	// ClusterLabel is the alert label holding the cluster; it identifies the services of an Alertmanager
+	ClusterLabel string
 	// Interval between polls
 	Interval time.Duration
 	// Filter holds Alertmanager matchers applied to every target
@@ -74,21 +81,21 @@ type Config struct {
 
 // Poller polls Alertmanagers and reconciles Icinga with their alerts
 type Poller struct {
-	cfg     Config
-	am      *AlertmanagerClient
-	handler Handler
-	icinga  IcingaClient
-	logger  *slog.Logger
-	now     func() time.Time
+	cfg      Config
+	am       *AlertmanagerClient
+	handler  Handler
+	icinga   IcingaClient
+	clusters ClusterSource
+	logger   *slog.Logger
+	now      func() time.Time
 
 	mu          sync.Mutex
-	targets     []Target
 	missing     map[string]map[string]int
 	healthKnown map[string]struct{}
 }
 
-// New returns a poller for the targets in cfg.Path
-func New(cfg Config, am *AlertmanagerClient, handler Handler, icinga IcingaClient, logger *slog.Logger) (*Poller, error) {
+// New returns a poller for the Alertmanagers of the cluster hosts
+func New(cfg Config, am *AlertmanagerClient, handler Handler, icinga IcingaClient, clusters ClusterSource, logger *slog.Logger) *Poller {
 	if cfg.ResolveAfter < 1 {
 		cfg.ResolveAfter = 1
 	}
@@ -97,48 +104,32 @@ func New(cfg Config, am *AlertmanagerClient, handler Handler, icinga IcingaClien
 		cfg.Concurrency = 1
 	}
 
-	p := &Poller{
+	if cfg.ClusterLabel == "" {
+		cfg.ClusterLabel = hosts.VarCluster
+	}
+
+	return &Poller{
 		cfg:         cfg,
 		am:          am,
 		handler:     handler,
 		icinga:      icinga,
+		clusters:    clusters,
 		logger:      logger,
 		now:         time.Now,
 		missing:     map[string]map[string]int{},
 		healthKnown: map[string]struct{}{},
 	}
-
-	err := p.Reload()
-	if err != nil {
-		return nil, err
-	}
-
-	return p, nil
-}
-
-// Reload re-reads the targets file. On error, the previous targets are kept.
-func (p *Poller) Reload() error {
-	targets, err := LoadTargets(p.cfg.Path)
-	if err != nil {
-		return err
-	}
-
-	p.mu.Lock()
-	p.targets = targets
-	p.mu.Unlock()
-
-	p.logger.Info("Loaded Alertmanagers to poll", "component", "poller", "count", len(targets), "file", p.cfg.Path)
-
-	return nil
-}
-
-// Path returns the targets file path
-func (p *Poller) Path() string {
-	return p.cfg.Path
 }
 
 // Run polls until the context is cancelled
 func (p *Poller) Run(ctx context.Context) {
+	// The Alertmanagers are known once the hosts were read from Icinga
+	select {
+	case <-ctx.Done():
+		return
+	case <-p.clusters.Ready():
+	}
+
 	ticker := time.NewTicker(p.cfg.Interval)
 	defer ticker.Stop()
 
@@ -159,9 +150,16 @@ func (p *Poller) Poll(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, max(p.cfg.Interval, time.Minute))
 	defer cancel()
 
-	p.mu.Lock()
-	targets := append([]Target{}, p.targets...)
-	p.mu.Unlock()
+	if !p.clusters.Loaded() {
+		p.logger.Debug("Skipping poll, the hosts have not been read from Icinga yet", "component", "poller")
+		return
+	}
+
+	targets := targetsOf(p.clusters.Clusters())
+	if len(targets) == 0 {
+		p.logger.Debug("No cluster host has vars.alertmanager, nothing to poll", "component", "poller")
+		return
+	}
 
 	states, errStates := p.icinga.GetServiceStates(ctx, fmt.Sprintf(`service.vars.bridge_uuid == %q`, p.cfg.ID))
 	if errStates != nil {
@@ -360,20 +358,15 @@ func (r *reconciliation) alert(ctx context.Context, log *slog.Logger, ga *Gettab
 	r.stats.submitted++
 }
 
-// owns reports whether a service belongs to this target: an alert service whose
-// label variables match the target's labels
+// owns reports whether a service belongs to this target: an alert service of its cluster
 func (r *reconciliation) owns(s *icinga2.ServiceState) bool {
 	if _, ok := s.Vars[VarBridgeKind]; ok {
 		return false
 	}
 
-	for k, v := range r.t.Labels {
-		if value, _ := s.Vars["label_"+k].(string); value != v {
-			return false
-		}
-	}
+	cluster, _ := s.Vars["label_"+r.p.cfg.ClusterLabel].(string)
 
-	return true
+	return cluster == r.t.Name
 }
 
 // resolveMissing sets services to OK whose alerts were not active in ResolveAfter polls
@@ -513,18 +506,9 @@ func (p *Poller) relevantDowntimes(r *reconciliation) []icinga2.Downtime {
 
 // reportHealth submits whether the Alertmanager could be polled
 func (r *reconciliation) reportHealth(ctx context.Context, log *slog.Logger, alerts, silenced int, errPoll error) {
-	host, derived, err := r.p.handler.HostForLabels(ctx, r.t.Labels)
-	if err != nil {
-		log.Error("Could not ensure host for Alertmanager health", "error", err.Error())
-		return
-	}
+	host, service := r.t.Host, "alertmanager"
 
-	service := "alertmanager"
-	if !derived {
-		service = "alertmanager-" + serviceNameChars.ReplaceAllString(r.t.Name, "_")
-	}
-
-	err = r.p.ensureHealthService(ctx, host, service, r.t)
+	err := r.p.ensureHealthService(ctx, host, service, r.t)
 	if err != nil {
 		log.Error("Could not create Alertmanager health service", "host", host, "service", service, "error", err.Error())
 		return
@@ -554,8 +538,6 @@ func (r *reconciliation) reportHealth(ctx context.Context, log *slog.Logger, ale
 	}
 }
 
-var serviceNameChars = regexp.MustCompile(`[^-+_.:,a-zA-Z0-9]`)
-
 // ensureHealthService creates the health service of an Alertmanager if needed
 func (p *Poller) ensureHealthService(ctx context.Context, host, name string, t *Target) error {
 	full := host + "!" + name
@@ -576,7 +558,7 @@ func (p *Poller) ensureHealthService(ctx context.Context, host, name string, t *
 		err = p.icinga.CreateService(ctx, icinga2.Service{
 			Name:               name,
 			HostName:           host,
-			DisplayName:        "Alertmanager " + t.Name,
+			DisplayName:        "Alertmanager",
 			CheckCommand:       "dummy",
 			EnableActiveChecks: true,
 			CheckInterval:      interval,

@@ -53,25 +53,17 @@ type Config struct {
 	IcingaURL               []string
 	IcingaTLSConfig         *tls.Config
 
-	HostLabels         []string
-	HostLabelSeparator string
-	HostNamePrefix     string
-	HostMappingFile    string
-	HostTemplates      []string
-	HostCheckCommand   string
-	HostZone           string
-	StaticHostVars     map[string]string
-	HostCacheTTL       time.Duration
-	HostKeepFor        time.Duration
+	ClusterLabel        string
+	ProjectLabel        string
+	HostRefreshInterval time.Duration
 
-	AlertmanagersFile string
-	PollInterval      time.Duration
-	PollFilter        []string
-	PollReceiver      string
-	PollResolveAfter  int
-	PollSilences      bool
-	PollConcurrency   int
-	PollTLSConfig     *tls.Config
+	PollInterval     time.Duration
+	PollFilter       []string
+	PollReceiver     string
+	PollResolveAfter int
+	PollSilences     bool
+	PollConcurrency  int
+	PollTLSConfig    *tls.Config
 }
 
 func NewConfigFromCLI(cli *CLI) (*Config, error) {
@@ -105,17 +97,9 @@ func NewConfigFromCLI(cli *CLI) (*Config, error) {
 		NotesURLAnnotations:      cli.NotesURLAnnotations,
 		StaticServiceVars:        cli.StaticServiceVars,
 		CustomSeverityLevels:     cli.CustomSeverityLevels,
-		HostLabels:               nonEmpty(cli.HostLabels),
-		HostLabelSeparator:       cli.HostLabelSeparator,
-		HostNamePrefix:           cli.HostNamePrefix,
-		HostMappingFile:          cli.HostMappingFile,
-		HostTemplates:            nonEmpty(cli.HostTemplates),
-		HostCheckCommand:         cli.HostCheckCommand,
-		HostZone:                 cli.HostZone,
-		StaticHostVars:           cli.StaticHostVars,
-		HostCacheTTL:             cli.HostCacheTTL,
-		HostKeepFor:              cli.HostKeepFor,
-		AlertmanagersFile:        cli.AlertmanagersFile,
+		ClusterLabel:             cli.ClusterLabel,
+		ProjectLabel:             cli.ProjectLabel,
+		HostRefreshInterval:      cli.HostRefreshInterval,
 		PollInterval:             cli.PollInterval,
 		PollFilter:               nonEmpty(cli.PollFilter),
 		PollReceiver:             cli.PollReceiver,
@@ -125,12 +109,13 @@ func NewConfigFromCLI(cli *CLI) (*Config, error) {
 	}
 
 	conf.BearerTokens = nonEmpty(conf.BearerTokens)
-	if len(conf.BearerTokens) == 0 && conf.AlertmanagersFile == "" {
-		return &conf, errNoBearerToken
+
+	if conf.PollInterval <= 0 || conf.HostRefreshInterval <= 0 {
+		return &conf, errIntervals
 	}
 
-	if conf.AlertmanagersFile != "" && conf.PollInterval <= 0 {
-		return &conf, errPollInterval
+	if conf.ClusterLabel == "" {
+		return &conf, errNoClusterLabel
 	}
 
 	conf.PollTLSConfig = &tls.Config{
@@ -149,10 +134,6 @@ func NewConfigFromCLI(cli *CLI) (*Config, error) {
 		}
 
 		conf.PollTLSConfig = pollTLS
-	}
-
-	if conf.HostMappingFile != "" && len(conf.HostLabels) == 0 {
-		return &conf, errMappingWithoutLabels
 	}
 
 	// Try to load the TLS configuration
@@ -192,9 +173,8 @@ func NewConfigFromCLI(cli *CLI) (*Config, error) {
 }
 
 var (
-	errNoBearerToken        = errors.New("at least one non-empty bearer token is required (or --alertmanagers-file for polling only)")
-	errPollInterval         = errors.New("--poll-interval must be positive")
-	errMappingWithoutLabels = errors.New("a host mapping file requires --host-labels")
+	errIntervals      = errors.New("--poll-interval and --host-refresh-interval must be positive")
+	errNoClusterLabel = errors.New("--cluster-label must not be empty")
 )
 
 // nonEmpty returns the trimmed, non-empty entries of the given list

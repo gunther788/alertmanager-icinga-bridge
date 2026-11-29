@@ -1,5 +1,5 @@
 alertname="${1:-TestAlert}"
-# The bridge derives the Icinga host from these labels (cluster-project)
+# The bridge puts the alert on the Icinga host with these vars.cluster and vars.project_id
 cluster="${2:-demo}"
 project="${3:-p-demo1}"
 

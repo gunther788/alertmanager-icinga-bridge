@@ -17,7 +17,8 @@ type TimeStamp string
 type Vars map[string]any
 
 type QueryFilter struct {
-	Filter string `json:"filter"`
+	Filter string   `json:"filter"`
+	Attrs  []string `json:"attrs,omitempty"`
 }
 
 type ExitStatus int

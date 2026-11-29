@@ -4,6 +4,7 @@ package config
 
 import (
 	"testing"
+	"time"
 )
 
 func TestCLIConfig(t *testing.T) {
@@ -11,10 +12,13 @@ func TestCLIConfig(t *testing.T) {
 	expectedKey := "testdata/selfsigned.key.pem"
 
 	cli := CLI{
-		TLSKeyPath:   expectedKey,
-		TLSCertPath:  expectedCert,
-		IcingaCAFile: expectedCert,
-		BearerToken:  []string{"token"},
+		TLSKeyPath:          expectedKey,
+		TLSCertPath:         expectedCert,
+		IcingaCAFile:        expectedCert,
+		BearerToken:         []string{"token"},
+		ClusterLabel:        "cluster",
+		PollInterval:        time.Minute,
+		HostRefreshInterval: time.Minute,
 	}
 
 	actual, err := NewConfigFromCLI(&cli)
@@ -33,26 +37,32 @@ func TestCLIConfig(t *testing.T) {
 }
 
 func TestCLIConfig_Validation(t *testing.T) {
+	valid := func() CLI {
+		return CLI{
+			BearerToken:         []string{"t", " u ", ""},
+			ClusterLabel:        "cluster",
+			PollInterval:        time.Minute,
+			HostRefreshInterval: time.Minute,
+		}
+	}
+
 	testCases := map[string]struct {
-		have    CLI
+		change  func(*CLI)
 		wantErr string
 	}{
-		"blank tokens": {
-			have:    CLI{BearerToken: []string{" ", ""}},
-			wantErr: "at least one non-empty bearer token is required (or --alertmanagers-file for polling only)",
-		},
-		"mapping without labels": {
-			have:    CLI{BearerToken: []string{"t"}, HostMappingFile: "mapping.yaml"},
-			wantErr: "a host mapping file requires --host-labels",
-		},
-		"labels are trimmed": {
-			have: CLI{BearerToken: []string{"t", " u "}, HostLabels: []string{" cluster", "", "project "}},
-		},
+		"valid":               {change: func(*CLI) {}},
+		"no tokens":           {change: func(c *CLI) { c.BearerToken = nil }},
+		"no poll interval":    {change: func(c *CLI) { c.PollInterval = 0 }, wantErr: "--poll-interval and --host-refresh-interval must be positive"},
+		"no refresh interval": {change: func(c *CLI) { c.HostRefreshInterval = 0 }, wantErr: "--poll-interval and --host-refresh-interval must be positive"},
+		"no cluster label":    {change: func(c *CLI) { c.ClusterLabel = "" }, wantErr: "--cluster-label must not be empty"},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			got, err := NewConfigFromCLI(&tc.have)
+			cli := valid()
+			tc.change(&cli)
+
+			got, err := NewConfigFromCLI(&cli)
 
 			if tc.wantErr != "" {
 				if err == nil || err.Error() != tc.wantErr {
@@ -66,12 +76,8 @@ func TestCLIConfig_Validation(t *testing.T) {
 				t.Fatalf("unexpected error %v", err)
 			}
 
-			if len(got.BearerTokens) != 2 || got.BearerTokens[1] != "u" {
+			if cli.BearerToken != nil && (len(got.BearerTokens) != 2 || got.BearerTokens[1] != "u") {
 				t.Errorf("unexpected tokens %q", got.BearerTokens)
-			}
-
-			if len(got.HostLabels) != 2 || got.HostLabels[0] != "cluster" || got.HostLabels[1] != "project" {
-				t.Errorf("unexpected host labels %q", got.HostLabels)
 			}
 		})
 	}
