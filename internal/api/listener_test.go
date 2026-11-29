@@ -435,7 +435,7 @@ func TestPrepareService_WithZoneHostTemplate(t *testing.T) {
 		},
 	}
 
-	hostName, _, _ := l.hostFor(context.Background(), &alert)
+	hostName, _, _ := l.hostFor(&alert)
 	svc := l.prepareService(hostName, "serviceName", "displayName", alert, 0, time.Duration(100))
 
 	if svc.HostName != "myHost" {

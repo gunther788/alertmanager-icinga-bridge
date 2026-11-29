@@ -1,33 +1,45 @@
 # Alertmanager-Icinga-Bridge
 
 One bridge brings the alerts of many Prometheus Alertmanagers (e.g. one per Kubernetes cluster) into
-Icinga 2. Every alert becomes an Icinga service on a host derived from the alert's `cluster` and
-`project` labels; the hosts are created on demand. The bridge polls the Alertmanagers' API to keep Icinga
-in sync with their active alerts and silences, and/or receives their notifications on a webhook.
+Icinga 2. The hosts are managed in Icinga, with the dependencies between them: a host per cluster and per
+cluster and project. Every alert becomes an Icinga service on the host matching its `cluster` and
+`project` labels. The bridge polls each cluster's Alertmanager API to keep Icinga in sync with the active
+alerts and silences, and/or receives Alertmanager notifications on a webhook.
 
 This is a fork of [NETWAYS/alertmanager-icinga-bridge](https://github.com/NETWAYS/alertmanager-icinga-bridge),
 itself a fork of [vshn/signalilo](https://github.com/vshn/signalilo).
 
 ## Overview
 
+You define the hosts (see [Hosts in Icinga](#hosts-in-icinga)):
+
+| Host | Variables |
+| ---- | --------- |
+| `xraydmz2` (cluster host) | `vars.cluster = "xraydmz2"`, optionally `vars.alertmanager = { url = "https://alertmanager.xraydmz2…" }` |
+| `xraydmz2-system` (project host, `<cluster>-<readable project name>`) | `vars.cluster = "xraydmz2"`, `vars.project = "system"`, `vars.project_id = "p-q2v7w"` |
+| `alertmanager-bridge` (`--icinga-hostname`) | none needed |
+
+The bridge puts each alert on a host:
+
 | Alert labels | Icinga host |
 | ------------ | ----------- |
-| `cluster=xraydmz2`, `project=p-q2v7w` | `xraydmz2-p-q2v7w` |
-| the same, with the mapping `xraydmz2/p-q2v7w: system` | `xraydmz2-system` |
+| `cluster=xraydmz2`, `project=p-q2v7w` (Rancher project ID) | `xraydmz2-system` (matches `vars.project_id`) |
+| `cluster=xraydmz2`, `project=system` (readable name) | `xraydmz2-system` (matches `vars.project`) |
 | `cluster=xraydmz2` (no `project`, e.g. `Watchdog`) | `xraydmz2` |
-| no `cluster` label (webhook only) | `alertmanager-bridge` |
+| `cluster=xraydmz2`, `project=p-unknown` (no project host) | `xraydmz2` |
+| no `cluster` label, or a cluster without a host | `alertmanager-bridge` |
 | `icinga_use_host=MyHost` | `MyHost` (must exist; takes precedence) |
 
-The bridge creates and maintains in Icinga:
+The bridge creates and maintains services, never hosts:
 
-* **`alertmanager-bridge`** (`--icinga-hostname`): the bridge's own host, with the service `heartbeat`
-  that turns CRITICAL when the bridge stops. Alerts without host labels land here.
-* **A host per cluster and project** with a service per alert (state from the `severity` label).
-* **`<cluster>!alertmanager`** (with polling): whether the cluster's Alertmanager can be polled.
-* **Downtimes** for silenced alerts (with polling).
+* **A service per alert** on its host (state from the `severity` label), removed again some time after it
+  turned OK.
+* **`<cluster host>!alertmanager`** for each cluster host with `vars.alertmanager`: whether that
+  Alertmanager can be polled.
+* **`alertmanager-bridge!heartbeat`**: turns CRITICAL when the bridge stops.
+* **Downtimes** for silenced alerts.
 
-Everything it creates carries `vars.bridge_uuid = <--id>`; services and hosts that are no longer needed
-are removed again.
+Everything it creates carries `vars.bridge_uuid = <--id>`.
 
 ## Installation
 
@@ -58,16 +70,15 @@ The package installs:
 
 * `/usr/bin/alertmanager-icinga-bridge`
 * `alertmanager-icinga-bridge.service`, running as the `alertmanager-icinga-bridge` user;
-  `systemctl reload` re-reads the host mapping and Alertmanagers files
+  `systemctl reload` re-reads the hosts from Icinga
 * `/etc/alertmanager-icinga-bridge/` (group `alertmanager-icinga-bridge`) with
   * `environment` (mode 0600): the settings as environment variables
-  * empty `host-mapping.yml` and `alertmanagers.yml`
   * put the webhook TLS certificate and key here, too
 * the example Icinga configuration and example files under `/usr/share/doc/alertmanager-icinga-bridge`
 
 ```bash
 dnf install alertmanager-icinga-bridge
-vi /etc/alertmanager-icinga-bridge/environment /etc/alertmanager-icinga-bridge/alertmanagers.yml
+vi /etc/alertmanager-icinga-bridge/environment
 systemctl enable --now alertmanager-icinga-bridge
 ```
 
@@ -78,11 +89,11 @@ same environment variables.
 
 ## Quick start
 
-1. Load [`contrib/icinga2-example.conf`](contrib/icinga2-example.conf) into Icinga (templates, host
-   groups and the API user) and adjust `k8s` (the bridge's `--id`) and the password.
-2. List the Alertmanagers in `/etc/alertmanager-icinga-bridge/alertmanagers.yml`
-   (see [Polling Alertmanagers](#polling-alertmanagers)).
-3. Set at least these in `/etc/alertmanager-icinga-bridge/environment`:
+1. Define the hosts in Icinga: `alertmanager-bridge`, a host per cluster (with `vars.alertmanager` to
+   poll its Alertmanager) and a host per project you want to see separately. Load the templates and the
+   API user from [`contrib/icinga2-example.conf`](contrib/icinga2-example.conf) and adjust `k8s` (the
+   bridge's `--id`) and the password.
+2. Set at least these in `/etc/alertmanager-icinga-bridge/environment`:
 
    ```
    ALERTMANAGER_ICINGA_BRIDGE_ID=k8s
@@ -90,80 +101,71 @@ same environment variables.
    ALERTMANAGER_ICINGA_BRIDGE_ICINGA_USERNAME=alertmanager-bridge
    ALERTMANAGER_ICINGA_BRIDGE_ICINGA_PASSWORD='CHANGEME'
    ALERTMANAGER_ICINGA_BRIDGE_ICINGA_CA=/var/lib/icinga2/certs/ca.crt
-   ALERTMANAGER_ICINGA_BRIDGE_HOST_TEMPLATE=alertmanager-host
    ALERTMANAGER_ICINGA_BRIDGE_SERVICE_TEMPLATE=alertmanager-service
-   ALERTMANAGER_ICINGA_BRIDGE_ALERTMANAGERS_FILE=/etc/alertmanager-icinga-bridge/alertmanagers.yml
    ALERTMANAGER_ICINGA_BRIDGE_POLL_FILTER='severity=~"warning|critical"'
    ```
 
    systemd strips quotes and interprets backslashes in this file; quote values with special characters
    in single quotes.
-4. `systemctl enable --now alertmanager-icinga-bridge`
+3. `systemctl enable --now alertmanager-icinga-bridge`
 
 The same settings are available as command line flags (see [Configuration](#configuration)).
 
-## Hosts from alert labels
+## Hosts in Icinga
 
-The values of the `--host-labels` (default `cluster,project`) are joined with `--host-label-separator`
-(default `-`) and prefixed with `--host-name-prefix` (default none). Characters other than letters, digits,
-`.`, `_` and `-` become `_`. The first label is required: alerts without it go to `--icinga-hostname`.
-Later labels that an alert does not carry are left out, unless the mapping file gives them a default.
+The bridge reads every host with a `vars.cluster` from Icinga at startup, every `--host-refresh-interval`
+(default 1m) and on `SIGHUP` (`systemctl reload`). It never creates, changes or removes hosts, so they and
+their dependencies (e.g. project hosts depending on their cluster host) are yours to manage in the Icinga
+configuration or the Director. [`contrib/icinga2-example.conf`](contrib/icinga2-example.conf) has examples.
 
-With polling, the labels of each Alertmanager in `alertmanagers.yml` are set on its alerts. Webhook
-alerts must carry them, e.g. as Prometheus `external_labels` or via `alert_relabel_configs`.
+* **Cluster host**: `vars.cluster`, no `vars.project`. Alerts of the cluster without a matching project
+  host land here. With `vars.alertmanager`, the bridge polls that Alertmanager:
 
-### Mapping label values
+  ```
+  vars.alertmanager = {
+    url = "https://alertmanager.xraydmz2.prod.example.com"
+    labels = { env = "prod" }                       // optional, set on every polled alert
+    filter = [ "severity=~\"warning|critical\"" ]   // optional, in addition to --poll-filter
+    receiver = "icinga"                             // optional, overrides --poll-receiver
+  }
+  ```
 
-`--host-mapping-file` (e.g. `/etc/alertmanager-icinga-bridge/host-mapping.yml`) translates label values,
-for example Rancher project IDs to project names
-(see [`contrib/host-mapping.example.yaml`](contrib/host-mapping.example.yaml)):
+* **Project host**, named `<cluster>-<readable project name>`: `vars.cluster`, `vars.project` (the readable
+  name) and `vars.project_id` (the Rancher project ID, or an array of them).
 
-```yaml
-defaults:
-  project: cluster          # optional: value for alerts without a "project" label
-labels:
-  project:
-    xraydmz2/p-q2v7w: system   # only for cluster xraydmz2
-    p-shared: shared           # for every cluster
-```
+An alert's `cluster` label (`--cluster-label`) is matched against `vars.cluster`, its `project` label
+(`--project-label`) against `vars.project_id` and `vars.project`. If two hosts claim the same cluster or
+project, the first by name is used and a warning is logged. Alerts without a cluster label, and alerts of
+a cluster without a host, go to `--icinga-hostname`. A webhook alert for a cluster whose hosts were not
+read yet fails, so Alertmanager retries it.
 
-A key can be scoped by the (original) values of the host labels that come before it, joined by `/`;
-scoped keys take precedence over plain ones. The file is checked at startup and re-read on `SIGHUP`
-(`systemctl reload`); if the new file is broken, the error is logged and the previous mapping stays.
-Hosts that already exist are not renamed: alerts go to the new host name, and the old host is removed
-by the garbage collection once its services are gone.
+With polling, the cluster label (and the `labels` of `vars.alertmanager`) are set on every alert of that
+Alertmanager. Webhook alerts must carry the cluster label themselves, e.g. as a Prometheus external label.
 
-### Hosts created on demand
+### Rancher project IDs and readable names
 
-When an alert arrives for a host that does not exist yet, the bridge creates it with the
-`--host-templates` (default `generic-host`), `--host-check-command` (default `dummy`, empty leaves it
-to the templates), `--host-zone` and these custom variables:
+Rancher identifies a project by an ID such as `p-q2v7w`, which is only unique within its cluster (the full
+ID is `c-xxxxx:p-q2v7w`); the same "system" project has a different ID in every cluster. The readable name
+is what people use.
 
-| Variable | Value |
-| -------- | ----- |
-| `vars.<label>` (e.g. `vars.cluster`, `vars.project`) | label value after mapping (`system`) |
-| `vars.<label>_source` (e.g. `vars.project_source`) | original value of a mapped label (`p-q2v7w`) |
-| `vars.bridge_uuid` | the bridge's `--id` |
-| `vars.bridge_created` | creation time (Unix seconds) |
-| `--static-host-vars` | as given |
+| Where | Uses | Why |
+| ----- | ---- | --- |
+| alert label `project` | ID (as Rancher's monitoring sets it), or a name if your rules set one | the bridge matches both |
+| `vars.project_id` on the project host | ID | to match the alerts; together with `vars.cluster`, as IDs repeat across clusters |
+| `vars.project` on the project host | name | to match alerts that carry the name, and for apply rules, host groups and notifications (`host.vars.project == "system"` across all clusters) |
+| host name `<cluster>-<name>` | name | readable, stable when a project is recreated with a new ID (only `vars.project_id` changes) |
+| `vars.label_project` on the services | whatever the alert carried (usually the ID) | the raw alert; the name is on the host |
 
-Use them in apply rules, host groups and notifications, e.g. `assign where host.vars.cluster == "xraydmz2"`.
-Known hosts are cached for `--host-cache-ttl` (default 10m), so usually only the first alert for a host
-costs an extra API call.
+So the ID is needed in exactly one place, `vars.project_id`, to connect the alerts to the host; everything
+people see and configure uses the readable name. When a project is recreated in Rancher, update
+`vars.project_id` (until then, its alerts land on the cluster host). Alerts with the new ID get new
+services on the project host; the services of the old ID are resolved once their alerts are gone and then
+cleaned up.
 
 ## Polling Alertmanagers
 
-With `--alertmanagers-file`, the bridge polls the Alertmanagers' API (`GET /api/v2/alerts`, no credentials
-needed) and reconciles Icinga with it
-(see [`contrib/alertmanagers.example.yaml`](contrib/alertmanagers.example.yaml)):
-
-```yaml
-alertmanagers:
-  - name: xraydmz2
-    url: https://alertmanager.xraydmz2.prod.example.com
-    labels:
-      cluster: xraydmz2
-```
+The bridge polls the Alertmanager of every cluster host with `vars.alertmanager` (`GET /api/v2/alerts`,
+no credentials needed) and reconciles Icinga with it.
 
 Every `--poll-interval` (default 1m), for each Alertmanager (`--poll-concurrency` at a time):
 
@@ -171,22 +173,22 @@ Every `--poll-interval` (default 1m), for each Alertmanager (`--poll-concurrency
   about either) become services as described above. A result is only submitted if Icinga does not already
   show it, so a quiet poll costs one Alertmanager request and no Icinga writes; heartbeat alerts are always
   submitted.
-* **The Alertmanager's `labels`** are set on every alert (overriding the alert's own values) and identify
-  its services: those whose `vars.label_<name>` match. They are required.
+* **Labels**: the cluster label (from `vars.cluster`) and the `labels` of `vars.alertmanager` are set on
+  every alert, overriding the alert's own values. The services of this Alertmanager are those whose
+  `vars.label_cluster` is the host's cluster.
 * **Gone alerts**: a non-OK service of this Alertmanager whose alert was missing in `--poll-resolve-after`
   polls in a row (default 2) is set to OK. Nothing is resolved while the Alertmanager cannot be polled.
 * **Silences** become fixed downtimes until the silence ends, with the author
   `alertmanager-icinga-bridge/<id>` and the silence in the comment; downtimes of expired or deleted
   silences are removed (`--no-poll-silences` turns this off).
-* **Reachability**: the service `alertmanager` on the cluster's host (from the labels; on
-  `alertmanager-bridge` named `alertmanager-<name>` if they do not form a host) is OK with the number of
-  alerts as perfdata, CRITICAL (hard after 3 failed polls) if the Alertmanager cannot be polled, and
-  UNKNOWN if the bridge stops polling.
+* **Reachability**: the service `alertmanager` on the cluster host is OK with the number of alerts as
+  perfdata, CRITICAL (hard after 3 failed polls) if the Alertmanager cannot be polled, and UNKNOWN if the
+  bridge stops polling. Remove it by hand when you remove `vars.alertmanager`.
 
 Choose what to poll with `--poll-filter` (Alertmanager matchers such as `severity=~"warning|critical"`,
 repeatable; per Alertmanager `filter`) and `--poll-receiver` (a regular expression for the receivers the
 alerts are routed to; per Alertmanager `receiver`), as alerts with an unknown severity become UNKNOWN in
-Icinga. The file is checked at startup and re-read on `SIGHUP`. Use `--poll-ca-file` for an internal CA.
+Icinga. Use `--poll-ca-file` for an internal CA.
 
 ## Webhook
 
@@ -285,31 +287,29 @@ Every `--gc-interval` (default 15m):
 
 * **Services** of the bridge (`vars.bridge_uuid` matches `--id`) are removed when they are OK and their
   last state change was more than `vars.keep_for` (from `--keep-for`, default 168h, stored in seconds)
-  ago. The bridge's own services
-  (`heartbeat`, `alertmanager`) are kept.
-* **Hosts** created by the bridge are removed when no service of the bridge is left on them and they were
-  created more than `--host-keep-for` (default 168h) ago; `--host-keep-for=0` keeps them.
-  `alertmanager-bridge` is never removed.
+  ago. The bridge's own services (`heartbeat`, `alertmanager`) are kept.
+* **Hosts** are never removed.
 
 ## Self-monitoring
 
 Every `--heartbeat-interval` (default 1m), the bridge submits OK to `alertmanager-bridge!heartbeat`
-(`--icinga-hostname`, `--heartbeat-service`). The bridge creates the host and the service if they do not
-exist; the service turns CRITICAL when no heartbeat arrived for three intervals. With polling, every
+(`--icinga-hostname`, `--heartbeat-service`). The host has to exist; the bridge creates the service if it
+does not, which turns CRITICAL when no heartbeat arrived for three intervals. With polling, every
 Alertmanager's `alertmanager` service shows whether it can be polled.
 
 ## Icinga configuration
 
-[`contrib/icinga2-example.conf`](contrib/icinga2-example.conf) has templates, host groups and an API user
-whose permissions are limited to the objects of the bridge (`host.vars.bridge_uuid`). The API user needs:
+[`contrib/icinga2-example.conf`](contrib/icinga2-example.conf) has the hosts, a dependency of the project
+hosts on their cluster host, templates, host groups and an API user whose permissions are limited to the
+hosts with a `vars.cluster` and `alertmanager-bridge`. The API user needs:
 
-* `objects/query/*`, `objects/create/host`, `objects/delete/host`
+* `objects/query/*` (hosts, services, downtimes)
 * `objects/create/service`, `objects/modify/service`, `objects/delete/service`
 * `actions/process-check-result`
 * for polling with silences: `actions/schedule-downtime`, `actions/remove-downtime`
 
-If you create `alertmanager-bridge` yourself, set `vars.bridge_uuid` on it as well, or the permissions
-above do not cover it.
+Do not use `disable_checks` in dependencies: Icinga ignores passive results, which is all the bridge
+sends, for unreachable objects.
 
 ## Configuration
 
@@ -327,9 +327,9 @@ Flags:
                                    Icinga API URL (can be repeated)
                                    ($ALERTMANAGER_ICINGA_BRIDGE_ICINGA_URL)
       --icinga-hostname="alertmanager-bridge"
-                                   Icinga host of the bridge itself:
-                                   heartbeat service and alerts without
-                                   host labels (created if missing)
+                                   Icinga host of the bridge itself
+                                   (must exist): heartbeat service
+                                   and alerts without a cluster host
                                    ($ALERTMANAGER_ICINGA_BRIDGE_ICINGA_HOSTNAME)
       --disable-keep-alives        Disable HTTP keepalives
                                    ($ALERTMANAGER_ICINGA_BRIDGE_DISABLE_KEEPALIVES)
@@ -366,9 +366,9 @@ Flags:
                                    incoming Alertmanager requests
                                    ($ALERTMANAGER_ICINGA_BRIDGE_LISTEN_ADDR)
       --bearer-token=BEARER-TOKEN,...
-                                   Bearer token for incoming requests (can
-                                   be repeated, e.g. one per Alertmanager;
-                                   required unless only polling is used)
+                                   Bearer token for the webhook (can be
+                                   repeated, e.g. one per Alertmanager;
+                                   without any, the webhook accepts nothing)
                                    ($ALERTMANAGER_ICINGA_BRIDGE_BEARER_TOKEN)
       --tls-cert-path=STRING       Path of a certificate file for
                                    TLS-enabled webhook endpoint (full chain)
@@ -438,48 +438,19 @@ Flags:
                                    Custom variable to be set for created Icinga
                                    services (variable=value, can be repeated)
                                    ($ALERTMANAGER_ICINGA_BRIDGE_STATIC_SERVICE_VAR)
-      --host-labels=cluster,project,...
-                                   Alert labels whose values form the Icinga
-                                   host name (hosts are created on demand)
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_HOST_LABELS)
-      --host-label-separator="-"
-                                   Separator between the label
-                                   values in derived host names
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_HOST_LABEL_SEPARATOR)
-      --host-name-prefix=STRING    Prefix for derived host names
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_HOST_NAME_PREFIX)
-      --host-mapping-file=STRING
-                                   YAML/JSON file that maps label values (e.g.
-                                   project IDs to names) for derived
-                                   host names; reloaded on SIGHUP
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_HOST_MAPPING_FILE)
-      --host-templates=generic-host,...
-                                   Templates for created Icinga
-                                   hosts (can be repeated)
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_HOST_TEMPLATE)
-      --host-check-command="dummy"
-                                   Check command for created Icinga hosts
-                                   (empty: leave it to the templates)
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_HOST_CHECK_COMMAND)
-      --host-zone=STRING           Zone for created Icinga hosts
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_HOST_ZONE)
-      --static-host-vars=KEY=VALUE;...
-                                   Custom variable to be set for created Icinga
-                                   hosts (variable=value, can be repeated)
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_STATIC_HOST_VAR)
-      --host-cache-ttl=10m         How long a host is assumed to
-                                   exist before it is looked up again
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_HOST_CACHE_TTL)
-      --host-keep-for=168h         Remove created hosts that have no
-                                   bridge services left and are older
-                                   than this (0 disables host removal)
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_HOST_KEEP_FOR)
-      --alertmanagers-file=STRING
-                                   YAML file listing the Alertmanagers
-                                   whose active alerts are polled;
-                                   reloaded on SIGHUP (empty disables polling)
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_ALERTMANAGERS_FILE)
+      --cluster-label="cluster"    Alert label matched against
+                                   vars.cluster of the Icinga hosts
+                                   ($ALERTMANAGER_ICINGA_BRIDGE_CLUSTER_LABEL)
+      --project-label="project"    Alert label matched against vars.project_id
+                                   (Rancher project ID) or vars.project
+                                   (readable name) of the Icinga hosts
+                                   ($ALERTMANAGER_ICINGA_BRIDGE_PROJECT_LABEL)
+      --host-refresh-interval=1m
+                                   How often the cluster and project hosts
+                                   are read from Icinga (also on SIGHUP)
+                                   ($ALERTMANAGER_ICINGA_BRIDGE_HOST_REFRESH_INTERVAL)
       --poll-interval=1m           Interval between polls of the Alertmanagers
+                                   (vars.alertmanager of the cluster hosts)
                                    ($ALERTMANAGER_ICINGA_BRIDGE_POLL_INTERVAL)
       --poll-filter=POLL-FILTER    Alertmanager matcher the polled alerts must
                                    match, e.g. severity=~"warning|critical"

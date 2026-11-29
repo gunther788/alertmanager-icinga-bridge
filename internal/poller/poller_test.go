@@ -11,8 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -30,7 +28,7 @@ var filterPattern = regexp.MustCompile(`^host\.name=="([^"]*)" && service\.name=
 // fakeIcinga keeps hosts, services, check results and downtimes in memory
 type fakeIcinga struct {
 	mu        sync.Mutex
-	hosts     map[string]bool
+	hosts     map[string]map[string]any // name -> vars
 	services  map[string]map[string]any
 	downtimes map[string]icinga2.Downtime
 	results   map[string]int
@@ -39,7 +37,7 @@ type fakeIcinga struct {
 
 func newFakeIcinga() *fakeIcinga {
 	return &fakeIcinga{
-		hosts:     map[string]bool{"bridge": true},
+		hosts:     map[string]map[string]any{"bridge": {}},
 		services:  map[string]map[string]any{},
 		downtimes: map[string]icinga2.Downtime{},
 		results:   map[string]int{},
@@ -72,20 +70,25 @@ func (f *fakeIcinga) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	case path == "/v1/objects/hosts/" && method(r) == http.MethodGet:
+		// The inventory asks for the hosts with a vars.cluster
+		results := []any{}
+		for name, vars := range f.hosts {
+			if _, ok := vars["cluster"]; ok {
+				results = append(results, map[string]any{"attrs": map[string]any{"name": name, "vars": vars}})
+			}
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
 	case strings.HasPrefix(path, "/v1/objects/hosts/"):
 		name := strings.TrimPrefix(path, "/v1/objects/hosts/")
 
-		switch method(r) {
-		case http.MethodGet:
-			if !f.hosts[name] {
-				http.NotFound(w, r)
-				return
-			}
-
-			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{map[string]any{"attrs": map[string]any{"name": name}}}})
-		case http.MethodPut:
-			f.hosts[name] = true
+		if _, ok := f.hosts[name]; !ok || method(r) != http.MethodGet {
+			http.NotFound(w, r)
+			return
 		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{map[string]any{"attrs": map[string]any{"name": name}}}})
 	case strings.HasPrefix(path, "/v1/objects/services/"):
 		f.service(w, r, strings.TrimPrefix(path, "/v1/objects/services/"), body)
 	case path == "/v1/actions/process-check-result/":
@@ -117,7 +120,7 @@ func (f *fakeIcinga) service(w http.ResponseWriter, r *http.Request, name string
 		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{map[string]any{"attrs": attrs}}})
 	case http.MethodPut, http.MethodPost:
 		host, short, _ := strings.Cut(name, "!")
-		if !f.hosts[host] {
+		if _, ok := f.hosts[host]; !ok {
 			http.Error(w, "host does not exist", http.StatusInternalServerError)
 			return
 		}
@@ -215,12 +218,16 @@ func setup(t *testing.T) *env {
 	t.Cleanup(icingaServer.Close)
 	t.Cleanup(amServer.Close)
 
-	path := filepath.Join(t.TempDir(), "alertmanagers.yaml")
-	content := fmt.Sprintf("alertmanagers:\n  - name: xraydmz2\n    url: %s/\n    labels:\n      cluster: xraydmz2\n    filter:\n      - namespace=\"default\"\n", amServer.URL)
-
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
+	// The hosts are managed outside the bridge
+	icinga.hosts["xraydmz2"] = map[string]any{
+		"cluster": "xraydmz2",
+		"alertmanager": map[string]any{
+			"url":    amServer.URL + "/",
+			"labels": map[string]any{"env": "prod"},
+			"filter": []any{`namespace="default"`},
+		},
 	}
+	icinga.hosts["xraydmz2-system"] = map[string]any{"cluster": "xraydmz2", "project": "system", "project_id": "p-q2v7w"}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := &config.Config{
@@ -233,22 +240,22 @@ func setup(t *testing.T) *env {
 	}
 
 	client := icinga2.NewClient(cfg, logger)
-	resolver, _ := hosts.NewResolver([]string{"cluster", "project"}, "-", "", "")
-	manager := hosts.NewManager(hosts.ManagerConfig{ID: "unittest", CacheTTL: time.Minute}, client, logger)
-	listener := api.NewListener(cfg, logger, client).WithHosts(resolver, manager)
 
-	p, err := New(Config{
+	inventory := hosts.NewInventory(hosts.Config{ClusterLabel: "cluster", ProjectLabel: "project"}, client, logger)
+	if err := inventory.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	listener := api.NewListener(cfg, logger, client).WithInventory(inventory)
+
+	p := New(Config{
 		ID:           "unittest",
-		Path:         path,
 		Interval:     time.Minute,
 		Filter:       []string{`severity=~"warning|critical"`},
 		ResolveAfter: 2,
 		SyncSilences: true,
 		Concurrency:  2,
-	}, &AlertmanagerClient{HTTP: amServer.Client()}, listener, client, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, &AlertmanagerClient{HTTP: amServer.Client()}, listener, client, inventory, logger)
 
 	p.now = func() time.Time { return time.Unix(1700000000, 0) }
 
@@ -302,9 +309,13 @@ func TestPoll(t *testing.T) {
 	e := setup(t)
 	ctx := context.Background()
 
+	quota := amAlert("ResourceQuota", "warning")
+	quota.Labels["project"] = "p-q2v7w"
+
 	e.am.alerts = []GettableAlert{
 		amAlert("PodCrashLooping", "critical"),
 		amAlert("PodPending", "warning", "silence-1"),
+		quota,
 	}
 	// The target's labels override the alert's own
 	e.am.alerts[0].Labels["cluster"] = "wrong"
@@ -320,8 +331,14 @@ func TestPoll(t *testing.T) {
 	}
 
 	services := e.alertServices(t)
-	if len(services) != 2 {
-		t.Fatalf("want 2 alert services, got %v", services)
+	if len(services) != 3 {
+		t.Fatalf("want 3 alert services, got %v", services)
+	}
+
+	// The project ID label puts the alert on the project host; vars.alertmanager.labels are added
+	quotaVars, _ := services["ResourceQuota"]["vars"].(map[string]any)
+	if services["ResourceQuota"]["host_name"] != "xraydmz2-system" || quotaVars["label_env"] != "prod" {
+		t.Errorf("unexpected ResourceQuota service %v", services["ResourceQuota"])
 	}
 
 	crash := services["PodCrashLooping"]
@@ -333,7 +350,7 @@ func TestPoll(t *testing.T) {
 		t.Errorf("unexpected PodPending service %v", services["PodPending"])
 	}
 
-	if state, output := e.health(t); state != 0 || !strings.Contains(output, "2 active alerts (1 silenced)") {
+	if state, output := e.health(t); state != 0 || !strings.Contains(output, "3 active alerts (1 silenced)") {
 		t.Errorf("unexpected health %v %q", state, output)
 	}
 
@@ -364,7 +381,7 @@ func TestPoll(t *testing.T) {
 	}
 
 	// PodCrashLooping is gone, the silence expired
-	e.am.alerts = []GettableAlert{amAlert("PodPending", "warning")}
+	e.am.alerts = []GettableAlert{amAlert("PodPending", "warning"), quota}
 	e.am.silences = nil
 
 	e.poller.Poll(ctx)
@@ -412,40 +429,6 @@ func TestPoll_AlertmanagerDown(t *testing.T) {
 
 	if vars["bridge_kind"] != "alertmanager" || vars["dummy_state"] != 3.0 {
 		t.Errorf("unexpected health service vars %v", vars)
-	}
-}
-
-func TestLoadTargets(t *testing.T) {
-	testCases := map[string]struct {
-		content string
-		wantErr string
-	}{
-		"ok":             {content: "alertmanagers:\n  - url: https://am.example.com/\n    labels: {cluster: a}\n"},
-		"no labels":      {content: "alertmanagers:\n  - url: https://am.example.com\n", wantErr: "labels are required"},
-		"bad url":        {content: "alertmanagers:\n  - url: am.example.com\n    labels: {cluster: a}\n", wantErr: "not an http(s) URL"},
-		"duplicate name": {content: "alertmanagers:\n  - {name: a, url: 'https://x', labels: {cluster: a}}\n  - {name: a, url: 'https://y', labels: {cluster: b}}\n", wantErr: "listed twice"},
-		"same labels":    {content: "alertmanagers:\n  - {url: 'https://x', labels: {cluster: a}}\n  - {url: 'https://y', labels: {cluster: a}}\n", wantErr: "same labels"},
-		"unknown field":  {content: "alertmanagers:\n  - {url: 'https://x', labels: {cluster: a}, lables: {}}\n", wantErr: "field lables not found"},
-	}
-
-	for name, tc := range testCases {
-		t.Run(name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "alertmanagers.yaml")
-			_ = os.WriteFile(path, []byte(tc.content), 0o600)
-
-			targets, err := LoadTargets(path)
-			if tc.wantErr == "" {
-				if err != nil || targets[0].Name != "am.example.com" || targets[0].URL != "https://am.example.com" {
-					t.Fatalf("unexpected %v %v", targets, err)
-				}
-
-				return
-			}
-
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
-			}
-		})
 	}
 }
 

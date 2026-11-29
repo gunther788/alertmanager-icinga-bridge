@@ -86,7 +86,7 @@ type CLI struct {
 
 	// Icinga Client
 	IcingaURL                []string `kong:"required,env='ALERTMANAGER_ICINGA_BRIDGE_ICINGA_URL',help='Icinga API URL (can be repeated)'"`
-	IcingaHostname           string   `kong:"default='alertmanager-bridge',env='ALERTMANAGER_ICINGA_BRIDGE_ICINGA_HOSTNAME',help='Icinga host of the bridge itself: heartbeat service and alerts without host labels (created if missing)'"`
+	IcingaHostname           string   `kong:"default='alertmanager-bridge',env='ALERTMANAGER_ICINGA_BRIDGE_ICINGA_HOSTNAME',help='Icinga host of the bridge itself (must exist): heartbeat service and alerts without a cluster host'"`
 	DisableKeepAlives        bool     `kong:"default=false,env='ALERTMANAGER_ICINGA_BRIDGE_DISABLE_KEEPALIVES',help='Disable HTTP keepalives'"`
 	DisplayNameAsServiceName bool     `kong:"default=false,env='ALERTMANAGER_ICINGA_BRIDGE_DISPLAY_NAME_AS_SERVICE_NAME',help='Set the Icinga service display name to the generated service name'"`
 	IcingaInsecureTLS        bool     `kong:"default=false,env='ALERTMANAGER_ICINGA_BRIDGE_ICINGA_INSECURE_TLS',help='Skip Icinga TLS verification'"`
@@ -103,7 +103,7 @@ type CLI struct {
 
 	// Alertmanager Webhook Receiver
 	ListenAddr           string   `kong:"default='127.0.0.1:8888',env='ALERTMANAGER_ICINGA_BRIDGE_LISTEN_ADDR',help='Listening address for the incoming Alertmanager requests'"`
-	BearerToken          []string `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_BEARER_TOKEN',help='Bearer token for incoming requests (can be repeated, e.g. one per Alertmanager; required unless only polling is used)'"`
+	BearerToken          []string `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_BEARER_TOKEN',help='Bearer token for the webhook (can be repeated, e.g. one per Alertmanager; without any, the webhook accepts nothing)'"`
 	TLSCertPath          string   `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_TLS_CERT',help='Path of a certificate file for TLS-enabled webhook endpoint (full chain)'"`
 	TLSKeyPath           string   `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_TLS_KEY',help='Path of a private key file for TLS-enabled webhook endpoint'"`
 	CheckCommand         string   `kong:"default='dummy',env='ALERTMANAGER_ICINGA_BRIDGE_SERVICE_CHECKS_COMMAND',help='Specify Icinga check command during service creation'"`
@@ -125,26 +125,18 @@ type CLI struct {
 	KeepFor           time.Duration     `kong:"default='168h',env='ALERTMANAGER_ICINGA_BRIDGE_KEEP_FOR',help='How long to keep created alerts around after they have been resolved'"`
 	StaticServiceVars map[string]string `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_STATIC_SERVICE_VAR',help='Custom variable to be set for created Icinga services (variable=value, can be repeated)'"`
 
-	// Hosts derived from alert labels
-	HostLabels         []string          `kong:"default='cluster,project',env='ALERTMANAGER_ICINGA_BRIDGE_HOST_LABELS',help='Alert labels whose values form the Icinga host name (hosts are created on demand)'"`
-	HostLabelSeparator string            `kong:"default='-',env='ALERTMANAGER_ICINGA_BRIDGE_HOST_LABEL_SEPARATOR',help='Separator between the label values in derived host names'"`
-	HostNamePrefix     string            `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_HOST_NAME_PREFIX',help='Prefix for derived host names'"`
-	HostMappingFile    string            `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_HOST_MAPPING_FILE',help='YAML/JSON file that maps label values (e.g. project IDs to names) for derived host names; reloaded on SIGHUP'"`
-	HostTemplates      []string          `kong:"default='generic-host',env='ALERTMANAGER_ICINGA_BRIDGE_HOST_TEMPLATE',help='Templates for created Icinga hosts (can be repeated)'"`
-	HostCheckCommand   string            `kong:"default='dummy',env='ALERTMANAGER_ICINGA_BRIDGE_HOST_CHECK_COMMAND',help='Check command for created Icinga hosts (empty: leave it to the templates)'"`
-	HostZone           string            `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_HOST_ZONE',help='Zone for created Icinga hosts'"`
-	StaticHostVars     map[string]string `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_STATIC_HOST_VAR',help='Custom variable to be set for created Icinga hosts (variable=value, can be repeated)'"`
-	HostCacheTTL       time.Duration     `kong:"default='10m',env='ALERTMANAGER_ICINGA_BRIDGE_HOST_CACHE_TTL',help='How long a host is assumed to exist before it is looked up again'"`
-	HostKeepFor        time.Duration     `kong:"default='168h',env='ALERTMANAGER_ICINGA_BRIDGE_HOST_KEEP_FOR',help='Remove created hosts that have no bridge services left and are older than this (0 disables host removal)'"`
+	// Hosts in Icinga
+	ClusterLabel        string        `kong:"default='cluster',env='ALERTMANAGER_ICINGA_BRIDGE_CLUSTER_LABEL',help='Alert label matched against vars.cluster of the Icinga hosts'"`
+	ProjectLabel        string        `kong:"default='project',env='ALERTMANAGER_ICINGA_BRIDGE_PROJECT_LABEL',help='Alert label matched against vars.project_id (Rancher project ID) or vars.project (readable name) of the Icinga hosts'"`
+	HostRefreshInterval time.Duration `kong:"default='1m',env='ALERTMANAGER_ICINGA_BRIDGE_HOST_REFRESH_INTERVAL',help='How often the cluster and project hosts are read from Icinga (also on SIGHUP)'"`
 
-	// Polling Alertmanagers
-	AlertmanagersFile string        `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_ALERTMANAGERS_FILE',help='YAML file listing the Alertmanagers whose active alerts are polled; reloaded on SIGHUP (empty disables polling)'"`
-	PollInterval      time.Duration `kong:"default='1m',env='ALERTMANAGER_ICINGA_BRIDGE_POLL_INTERVAL',help='Interval between polls of the Alertmanagers'"`
-	PollFilter        []string      `kong:"sep='none',env='ALERTMANAGER_ICINGA_BRIDGE_POLL_FILTER',help='Alertmanager matcher the polled alerts must match, e.g. severity=~\"warning|critical\" (can be repeated)'"`
-	PollReceiver      string        `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_POLL_RECEIVER',help='Only poll alerts routed to receivers matching this regular expression'"`
-	PollResolveAfter  int           `kong:"default='2',env='ALERTMANAGER_ICINGA_BRIDGE_POLL_RESOLVE_AFTER',help='Resolve a service once its alert was missing in this many polls in a row'"`
-	PollSilences      bool          `kong:"default='true',negatable,env='ALERTMANAGER_ICINGA_BRIDGE_POLL_SILENCES',help='Mirror silences of polled alerts as Icinga downtimes'"`
-	PollConcurrency   int           `kong:"default='8',env='ALERTMANAGER_ICINGA_BRIDGE_POLL_CONCURRENCY',help='Number of Alertmanagers polled at the same time'"`
-	PollCAFile        string        `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_POLL_CA',help='Path of a CA certificate for the Alertmanager URLs (default: system CAs)'"`
-	PollInsecureTLS   bool          `kong:"default=false,env='ALERTMANAGER_ICINGA_BRIDGE_POLL_INSECURE_TLS',help='Skip TLS verification of the Alertmanager URLs'"`
+	// Polling the Alertmanagers in vars.alertmanager of the cluster hosts
+	PollInterval     time.Duration `kong:"default='1m',env='ALERTMANAGER_ICINGA_BRIDGE_POLL_INTERVAL',help='Interval between polls of the Alertmanagers (vars.alertmanager of the cluster hosts)'"`
+	PollFilter       []string      `kong:"sep='none',env='ALERTMANAGER_ICINGA_BRIDGE_POLL_FILTER',help='Alertmanager matcher the polled alerts must match, e.g. severity=~\"warning|critical\" (can be repeated)'"`
+	PollReceiver     string        `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_POLL_RECEIVER',help='Only poll alerts routed to receivers matching this regular expression'"`
+	PollResolveAfter int           `kong:"default='2',env='ALERTMANAGER_ICINGA_BRIDGE_POLL_RESOLVE_AFTER',help='Resolve a service once its alert was missing in this many polls in a row'"`
+	PollSilences     bool          `kong:"default='true',negatable,env='ALERTMANAGER_ICINGA_BRIDGE_POLL_SILENCES',help='Mirror silences of polled alerts as Icinga downtimes'"`
+	PollConcurrency  int           `kong:"default='8',env='ALERTMANAGER_ICINGA_BRIDGE_POLL_CONCURRENCY',help='Number of Alertmanagers polled at the same time'"`
+	PollCAFile       string        `kong:"env='ALERTMANAGER_ICINGA_BRIDGE_POLL_CA',help='Path of a CA certificate for the Alertmanager URLs (default: system CAs)'"`
+	PollInsecureTLS  bool          `kong:"default=false,env='ALERTMANAGER_ICINGA_BRIDGE_POLL_INSECURE_TLS',help='Skip TLS verification of the Alertmanager URLs'"`
 }

@@ -1,7 +1,7 @@
 # Environment for alertmanager-icinga-bridge.service.
 # See `alertmanager-icinga-bridge --help` for all settings and their variables.
 # Restart the service after changes; `systemctl reload` only re-reads the
-# host mapping and Alertmanagers files.
+# hosts from Icinga.
 # systemd strips quotes and interprets backslashes in values: put values with
 # special characters (quotes, backslashes, spaces) in single quotes.
 
@@ -15,17 +15,17 @@ ALERTMANAGER_ICINGA_BRIDGE_ICINGA_PASSWORD='CHANGEME'
 #ALERTMANAGER_ICINGA_BRIDGE_ICINGA_CA=/var/lib/icinga2/certs/ca.crt
 #ALERTMANAGER_ICINGA_BRIDGE_ICINGA_INSECURE_TLS=false
 
-# The bridge's own host (heartbeat, alerts without host labels; created if missing)
+# The bridge's own host (must exist): heartbeat, alerts without a cluster host
 #ALERTMANAGER_ICINGA_BRIDGE_ICINGA_HOSTNAME=alertmanager-bridge
 
-# Hosts derived from alert labels (created on demand)
-#ALERTMANAGER_ICINGA_BRIDGE_HOST_LABELS=cluster,project
-#ALERTMANAGER_ICINGA_BRIDGE_HOST_MAPPING_FILE=/etc/alertmanager-icinga-bridge/host-mapping.yml
-#ALERTMANAGER_ICINGA_BRIDGE_HOST_TEMPLATE=alertmanager-host
-#ALERTMANAGER_ICINGA_BRIDGE_HOST_KEEP_FOR=168h
+# Hosts in Icinga: hosts with vars.cluster (cluster hosts) and with
+# vars.cluster, vars.project and vars.project_id (project hosts); the bridge
+# polls the Alertmanager in vars.alertmanager of the cluster hosts
+#ALERTMANAGER_ICINGA_BRIDGE_CLUSTER_LABEL=cluster
+#ALERTMANAGER_ICINGA_BRIDGE_PROJECT_LABEL=project
+#ALERTMANAGER_ICINGA_BRIDGE_HOST_REFRESH_INTERVAL=1m
 
-# Poll the Alertmanagers listed in this file
-ALERTMANAGER_ICINGA_BRIDGE_ALERTMANAGERS_FILE=/etc/alertmanager-icinga-bridge/alertmanagers.yml
+# Polling
 #ALERTMANAGER_ICINGA_BRIDGE_POLL_INTERVAL=1m
 #ALERTMANAGER_ICINGA_BRIDGE_POLL_FILTER='severity=~"warning|critical"'
 #ALERTMANAGER_ICINGA_BRIDGE_POLL_RECEIVER=

@@ -5,17 +5,16 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/NETWAYS/alertmanager-icinga-bridge/internal/hosts"
 	"github.com/NETWAYS/alertmanager-icinga-bridge/internal/icinga2"
 )
 
@@ -92,34 +91,32 @@ func (f *fakeIcinga) object(w http.ResponseWriter, r *http.Request, objects map[
 	}
 }
 
-func newHostListener(t *testing.T, ts *httptest.Server, mapping string) *Listener {
+// stubInventory maps "cluster/project" and "cluster" to hosts
+type stubInventory map[string]string
+
+func (s stubInventory) HostFor(labels map[string]string) (string, bool, error) {
+	if host, ok := s[labels["cluster"]+"/"+labels["project"]]; ok && labels["project"] != "" {
+		return host, true, nil
+	}
+
+	host, ok := s[labels["cluster"]]
+
+	return host, ok, nil
+}
+
+func newHostListener(t *testing.T, ts *httptest.Server) *Listener {
 	t.Helper()
 
 	cfg := testConfig(ts.URL)
-	cfg.HostLabels = []string{"cluster", "project"}
 	cfg.BearerTokens = []string{"t"}
 
-	path := ""
-
-	if mapping != "" {
-		path = t.TempDir() + "/mapping.yaml"
-		_ = writeFile(path, mapping)
-	}
-
-	resolver, err := hosts.NewResolver(cfg.HostLabels, "-", "", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	client := icinga2.NewClient(cfg, testLogger())
-	manager := hosts.NewManager(hosts.ManagerConfig{
-		ID:           cfg.ID,
-		Templates:    []string{"generic-host"},
-		CheckCommand: "dummy",
-		CacheTTL:     time.Minute,
-	}, client, testLogger())
 
-	return NewListener(cfg, testLogger(), client).WithHosts(resolver, manager)
+	return NewListener(cfg, testLogger(), client).WithInventory(stubInventory{
+		"xraydmz2":         "xraydmz2",
+		"xraydmz2/p-q2v7w": "xraydmz2-system",
+		"xraydmz2/system":  "xraydmz2-system",
+	})
 }
 
 func clusterAlert(alertname, cluster, project string) Alert {
@@ -140,19 +137,23 @@ func clusterAlert(alertname, cluster, project string) Alert {
 	}
 }
 
-func TestManageIcingaResults_DerivedHosts(t *testing.T) {
+func TestManageIcingaResults_InventoryHosts(t *testing.T) {
 	icinga := newFakeIcinga()
-	icinga.hosts["unittest"] = map[string]any{"name": "unittest"}
+	for _, h := range []string{"unittest", "xraydmz2", "xraydmz2-system"} {
+		icinga.hosts[h] = map[string]any{"name": h}
+	}
 
 	ts := httptest.NewServer(icinga)
 	defer ts.Close()
 
-	l := newHostListener(t, ts, "labels:\n  project:\n    p-q2v7w: system\n")
+	l := newHostListener(t, ts)
 
 	payload := WebhookPayload{Alerts: []Alert{
-		clusterAlert("PodCrashLooping", "xraydmz2", "p-q2v7w"),
-		clusterAlert("PodPending", "xraydmz2", "p-q2v7w"),
-		clusterAlert("Watchdog", "xraydmz3", ""),
+		clusterAlert("PodCrashLooping", "xraydmz2", "p-q2v7w"), // Rancher project ID
+		clusterAlert("PodPending", "xraydmz2", "system"),       // readable name
+		clusterAlert("Watchdog", "xraydmz2", ""),               // cluster-wide
+		clusterAlert("Quota", "xraydmz2", "p-unknown"),         // project without a host
+		clusterAlert("Elsewhere", "other", ""),                 // cluster without a host
 		{Status: "firing", Labels: map[string]string{"alertname": "NoCluster", "severity": "warning"}},
 	}}
 
@@ -160,71 +161,56 @@ func TestManageIcingaResults_DerivedHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, name := range []string{"xraydmz2-system", "xraydmz3"} {
-		host, ok := icinga.hosts[name]
-		if !ok {
-			t.Fatalf("host %s was not created; requests: %v", name, icinga.requests)
-		}
-
-		vars, _ := host["vars"].(map[string]any)
-		if vars["bridge_uuid"] != "unittest" {
-			t.Errorf("host %s: unexpected vars %v", name, vars)
-		}
+	want := map[string]string{
+		"PodCrashLooping": "xraydmz2-system",
+		"PodPending":      "xraydmz2-system",
+		"Watchdog":        "xraydmz2",
+		"Quota":           "xraydmz2",
+		"Elsewhere":       "unittest",
+		"NoCluster":       "unittest",
 	}
 
-	if vars, _ := icinga.hosts["xraydmz2-system"]["vars"].(map[string]any); vars["project"] != "system" || vars["project_source"] != "p-q2v7w" || vars["cluster"] != "xraydmz2" {
-		t.Errorf("unexpected vars %v", vars)
+	for name := range icinga.services {
+		host, service, _ := strings.Cut(name, "!")
+		alertname, _, _ := strings.Cut(service, "_")
+
+		if want[alertname] != host {
+			t.Errorf("%s: want host %s, got %s", alertname, want[alertname], host)
+		}
+
+		delete(want, alertname)
 	}
 
-	creates := 0
+	if len(want) != 0 {
+		t.Errorf("missing services: %v", want)
+	}
 
 	for _, req := range icinga.requests {
 		if strings.HasPrefix(req, "PUT /v1/objects/hosts/") {
-			creates++
+			t.Errorf("the bridge must not create hosts: %s", req)
 		}
 	}
+}
 
-	if creates != 2 {
-		t.Errorf("want 2 host creations, got %d: %v", creates, icinga.requests)
-	}
+type notLoaded struct{}
 
-	wantHosts := map[string]int{"xraydmz2-system": 2, "xraydmz3": 1, "unittest": 1}
-	gotHosts := map[string]int{}
+func (notLoaded) HostFor(map[string]string) (string, bool, error) {
+	return "", false, errors.New("not loaded")
+}
 
-	for name, svc := range icinga.services {
-		host, _, _ := strings.Cut(name, "!")
-		gotHosts[host]++
+func TestManageIcingaResults_InventoryNotLoaded(t *testing.T) {
+	icinga := newFakeIcinga()
+	icinga.hosts["unittest"] = map[string]any{"name": "unittest"}
 
-		if svc["host_name"] != host {
-			t.Errorf("service %s has host_name %v", name, svc["host_name"])
-		}
-	}
+	ts := httptest.NewServer(icinga)
+	defer ts.Close()
 
-	for host, n := range wantHosts {
-		if gotHosts[host] != n {
-			t.Errorf("host %s: want %d services, got %d (%v)", host, n, gotHosts[host], gotHosts)
-		}
-	}
+	cfg := testConfig(ts.URL)
+	l := NewListener(cfg, testLogger(), icinga2.NewClient(cfg, testLogger())).WithInventory(notLoaded{})
 
-	if len(icinga.results) != 4 {
-		t.Fatalf("want 4 results, got %d", len(icinga.results))
-	}
-
-	if filter, _ := icinga.results[0]["filter"].(string); !strings.HasPrefix(filter, `host.name=="xraydmz2-system" && service.name=="PodCrashLooping_`) {
-		t.Errorf("unexpected filter %q", filter)
-	}
-
-	// A second notification needs no host lookups any more
-	icinga.requests = nil
-
-	if err := l.manageIcingaResults(context.Background(), payload); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, req := range icinga.requests {
-		if strings.Contains(req, "/v1/objects/hosts/") {
-			t.Errorf("unexpected host request %s", req)
-		}
+	err := l.manageIcingaResults(context.Background(), WebhookPayload{Alerts: []Alert{clusterAlert("A", "xraydmz2", "")}})
+	if err == nil || len(icinga.services) != 0 {
+		t.Fatalf("alerts must fail (so Alertmanager retries) until the hosts are known, got %v and %v", err, icinga.services)
 	}
 }
 
@@ -235,17 +221,13 @@ func TestManageIcingaResults_ExplicitHostWins(t *testing.T) {
 	ts := httptest.NewServer(icinga)
 	defer ts.Close()
 
-	l := newHostListener(t, ts, "")
+	l := newHostListener(t, ts)
 
 	alert := clusterAlert("Down", "xraydmz2", "p-q2v7w")
 	alert.Labels["icinga_use_host"] = "MyHost"
 
 	if err := l.manageIcingaResults(context.Background(), WebhookPayload{Alerts: []Alert{alert}}); err != nil {
 		t.Fatal(err)
-	}
-
-	if len(icinga.hosts) != 1 {
-		t.Fatalf("no host must be created, got %v", icinga.hosts)
 	}
 
 	for name := range icinga.services {
@@ -257,16 +239,17 @@ func TestManageIcingaResults_ExplicitHostWins(t *testing.T) {
 
 func TestManageIcingaResults_ContinuesAfterFailure(t *testing.T) {
 	icinga := newFakeIcinga()
+	icinga.hosts["xraydmz2"] = map[string]any{"name": "xraydmz2"}
 
 	ts := httptest.NewServer(icinga)
 	defer ts.Close()
 
-	l := newHostListener(t, ts, "")
+	l := newHostListener(t, ts)
 
 	payload := WebhookPayload{Alerts: []Alert{
 		// The fallback host "unittest" does not exist, so this one fails
 		{Status: "firing", Labels: map[string]string{"alertname": "NoCluster", "severity": "warning"}},
-		clusterAlert("PodPending", "xraydmz2", "p-1"),
+		clusterAlert("PodPending", "xraydmz2", ""),
 	}}
 
 	err := l.manageIcingaResults(context.Background(), payload)
@@ -293,10 +276,6 @@ func TestAuthHandler_MultipleTokens(t *testing.T) {
 			t.Errorf("token %q: want %d, got %d", token, want, w.Code)
 		}
 	}
-}
-
-func writeFile(path, content string) error {
-	return os.WriteFile(path, []byte(content), 0o600)
 }
 
 // method returns the HTTP method, honouring X-HTTP-Method-Override

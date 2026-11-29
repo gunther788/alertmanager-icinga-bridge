@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/NETWAYS/alertmanager-icinga-bridge/internal/config"
-	"github.com/NETWAYS/alertmanager-icinga-bridge/internal/hosts"
 	"github.com/NETWAYS/alertmanager-icinga-bridge/internal/icinga2"
 )
 
@@ -43,8 +42,7 @@ type Listener struct {
 	config               *config.Config
 	logger               *slog.Logger
 	icingaClient         *icinga2.Client
-	hostResolver         *hosts.Resolver
-	hostManager          HostEnsurer
+	inventory            HostLookup
 	serviceNameValidator *regexp.Regexp
 	fingerprintExcludes  map[string]struct{}
 	severityLevels       map[string]int
@@ -57,10 +55,9 @@ type Listener struct {
 	templatesGetter      AlertFieldGetter
 }
 
-// HostEnsurer makes sure a host derived from alert labels exists in Icinga
-type HostEnsurer interface {
-	Ensure(ctx context.Context, t hosts.Target) error
-	Forget(name string)
+// HostLookup finds the Icinga host for alert labels; implemented by hosts.Inventory
+type HostLookup interface {
+	HostFor(labels map[string]string) (string, bool, error)
 }
 
 // Timeout for handling a single alert at the Icinga API
@@ -114,10 +111,9 @@ func NewListener(config *config.Config, logger *slog.Logger, icingaClient *icing
 	return l
 }
 
-// WithHosts lets the listener derive hosts from alert labels and create them on demand
-func (l *Listener) WithHosts(resolver *hosts.Resolver, manager HostEnsurer) *Listener {
-	l.hostResolver = resolver
-	l.hostManager = manager
+// WithInventory lets the listener put alerts on the cluster and project hosts in Icinga
+func (l *Listener) WithInventory(inventory HostLookup) *Listener {
+	l.inventory = inventory
 
 	return l
 }
@@ -238,16 +234,15 @@ func (p *Plan) FullName() string {
 	return p.HostName + "!" + p.ServiceName
 }
 
-// PlanAlert computes the check result for an alert. Hosts derived from labels are
-// created if needed; nothing else is changed in Icinga.
-func (l *Listener) PlanAlert(ctx context.Context, alert *Alert) (Plan, error) {
+// PlanAlert computes the check result for an alert without changing anything in Icinga.
+func (l *Listener) PlanAlert(_ context.Context, alert *Alert) (Plan, error) {
 	displayName, ok := alert.Labels["alertname"]
 
 	if !ok {
 		l.logger.Warn("alert does not have label 'alertname'", "alert", alert)
 	}
 
-	hostName, useHostCheck, errHost := l.hostFor(ctx, alert)
+	hostName, useHostCheck, errHost := l.hostFor(alert)
 	if errHost != nil {
 		return Plan{}, errHost
 	}
@@ -296,24 +291,6 @@ func (l *Listener) HandleAlert(ctx context.Context, alert *Alert) error {
 	return l.ApplyPlan(ctxIcinga, plan, alert)
 }
 
-// HostForLabels returns the host for alerts with these labels, creating a derived host if
-// needed, and whether it was derived from the labels (else it is --icinga-hostname)
-func (l *Listener) HostForLabels(ctx context.Context, labels map[string]string) (string, bool, error) {
-	target, ok := l.hostResolver.Resolve(labels)
-	if !ok {
-		return l.config.IcingaHostname, false, nil
-	}
-
-	if l.hostManager != nil {
-		errEnsure := l.hostManager.Ensure(ctx, target)
-		if errEnsure != nil {
-			return "", false, errEnsure
-		}
-	}
-
-	return target.Name, true, nil
-}
-
 // ApplyPlan creates or updates the service of a planned result and submits the result
 func (l *Listener) ApplyPlan(ctx context.Context, plan Plan, alert *Alert) error {
 	icingaAction := icinga2.Action{
@@ -332,11 +309,6 @@ func (l *Listener) ApplyPlan(ctx context.Context, plan Plan, alert *Alert) error
 		svc, errUpsert := l.updateOrCreateService(ctx, plan.HostName, plan.ServiceName, plan.DisplayName, plan.ExitStatus, *alert)
 
 		if errUpsert != nil {
-			// The host may have been removed in Icinga; look it up again next time
-			if l.hostManager != nil {
-				l.hostManager.Forget(plan.HostName)
-			}
-
 			return errUpsert
 		}
 
@@ -429,8 +401,8 @@ func (l *Listener) manageIcingaResults(ctx context.Context, payload WebhookPaylo
 }
 
 // hostFor returns the Icinga host for an alert and whether it is an explicitly named
-// host whose host check the alert may set. Hosts derived from labels are created if needed.
-func (l *Listener) hostFor(ctx context.Context, alert *Alert) (string, bool, error) {
+// host whose host check the alert may set. All hosts must exist in Icinga.
+func (l *Listener) hostFor(alert *Alert) (string, bool, error) {
 	// An explicitly named host (icinga_use_host) wins; it must exist beforehand
 	if value := l.hostNameGetter.GetField(alert, 0); value != "" {
 		useHostCheck, _ := strconv.ParseBool(l.hostCheckGetter.GetField(alert, 0))
@@ -438,10 +410,19 @@ func (l *Listener) hostFor(ctx context.Context, alert *Alert) (string, bool, err
 		return value, useHostCheck, nil
 	}
 
-	// Derived from the host labels, or --icinga-hostname if the alert does not carry them
-	hostName, _, errHost := l.HostForLabels(ctx, alert.Labels)
+	// The project or cluster host, or --icinga-hostname if there is none
+	if l.inventory != nil {
+		hostName, ok, errHost := l.inventory.HostFor(alert.Labels)
+		if errHost != nil {
+			return "", false, errHost
+		}
 
-	return hostName, false, errHost
+		if ok {
+			return hostName, false, nil
+		}
+	}
+
+	return l.config.IcingaHostname, false, nil
 }
 
 // manageAlert handles a single alert from a webhook
