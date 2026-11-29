@@ -39,7 +39,9 @@ The bridge creates and maintains services, never hosts:
 * **`alertmanager-bridge!heartbeat`**: turns CRITICAL when the bridge stops.
 * **Downtimes** for silenced alerts.
 
-Everything it creates carries `vars.bridge_uuid = <--id>`.
+Every service it creates carries `vars.bridge_uuid = <--id>`: that is how the bridge tells its services
+from others on the same hosts (apply rules, the Director, another bridge with a different `--id`), which it
+never changes or removes. Hosts need no such variable.
 
 ## Installation
 
