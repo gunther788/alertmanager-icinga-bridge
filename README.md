@@ -146,23 +146,28 @@ Alertmanager. Webhook alerts must carry the cluster label themselves, e.g. as a 
 
 ### Rancher project IDs and readable names
 
-Rancher identifies a project by an ID such as `p-q2v7w`, which is only unique within its cluster (the full
-ID is `c-xxxxx:p-q2v7w`); the same "system" project has a different ID in every cluster. The readable name
-is what people use.
+Rancher identifies a project by an ID such as `p-q2v7w`. Here the IDs are predefined to match the
+applications, so the same ID is used in every cluster that runs the application: an ID alone does not
+identify a project in Rancher, only together with its cluster. The readable name is what people use.
+
+The bridge therefore always matches the cluster first and the project within it: an alert with
+`cluster=xraydmz3, project=p-q2v7w` goes to the project host with `vars.cluster = "xraydmz3"` and that ID,
+never to `xraydmz2`'s, and to the cluster host `xraydmz3` if that cluster has no such project host.
+Within one cluster, the IDs and readable names of all project hosts must be distinct; if two hosts claim
+the same one, the first by name is used and a warning is logged.
 
 | Where | Uses | Why |
 | ----- | ---- | --- |
 | alert label `project` | ID (as Rancher's monitoring sets it), or a name if your rules set one | the bridge matches both |
-| `vars.project_id` on the project host | ID | to match the alerts; together with `vars.cluster`, as IDs repeat across clusters |
+| `vars.project_id` on the project host | ID (or an array of IDs) | to match the alerts, together with `vars.cluster` |
 | `vars.project` on the project host | name | to match alerts that carry the name, and for apply rules, host groups and notifications (`host.vars.project == "system"` across all clusters) |
-| host name `<cluster>-<name>` | name | readable, stable when a project is recreated with a new ID (only `vars.project_id` changes) |
+| host name `<cluster>-<name>` | name | readable, and the same scheme in every cluster |
 | `vars.label_project` on the services | whatever the alert carried (usually the ID) | the raw alert; the name is on the host |
 
 So the ID is needed in exactly one place, `vars.project_id`, to connect the alerts to the host; everything
-people see and configure uses the readable name. When a project is recreated in Rancher, update
-`vars.project_id` (until then, its alerts land on the cluster host). Alerts with the new ID get new
-services on the project host; the services of the old ID are resolved once their alerts are gone and then
-cleaned up.
+people see and configure uses the readable name. If a project's ID changes, update `vars.project_id`
+(until then, its alerts land on the cluster host). Alerts with the new ID get new services on the project
+host; the services of the old ID are resolved once their alerts are gone and then cleaned up.
 
 ## Polling Alertmanagers
 
