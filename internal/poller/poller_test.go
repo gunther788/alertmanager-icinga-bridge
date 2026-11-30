@@ -440,3 +440,76 @@ func method(r *http.Request) string {
 
 	return r.Method
 }
+
+func TestPoll_OneServicePerAlertname(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+
+	pod := func(name, severity string, silencedBy ...string) GettableAlert {
+		a := amAlert("KubePodCrashLooping", severity, silencedBy...)
+		a.Labels["pod"] = name
+		a.Fingerprint = "fp-" + name
+		a.Annotations["message"] = "Pod " + name + " is crash looping"
+
+		return a
+	}
+
+	e.am.alerts = []GettableAlert{pod("web", "warning"), pod("api", "critical", "silence-1")}
+	e.am.silences = []Silence{{ID: "silence-1", CreatedBy: "alice", Comment: "known", EndsAt: time.Unix(1700003600, 0)}}
+	e.am.silences[0].Status.State = "active"
+
+	e.poller.Poll(ctx)
+
+	services := e.alertServices(t)
+	if len(services) != 1 {
+		t.Fatalf("want one service, got %v", services)
+	}
+
+	svc := services["KubePodCrashLooping"]
+	name := svc["full_name"].(string)
+	vars := svc["vars"].(map[string]any)
+
+	// The silenced CRITICAL alert does not count while another one is not silenced
+	if name != "xraydmz2!KubePodCrashLooping" || svc["state"] != 1.0 || len(vars["alerts"].(map[string]any)) != 2 {
+		t.Errorf("unexpected service %v", svc)
+	}
+
+	if len(e.icinga.downtimes) != 0 {
+		t.Errorf("no downtime while not all alerts are silenced, got %v", e.icinga.downtimes)
+	}
+
+	// Unchanged: nothing is resubmitted
+	e.poller.Poll(ctx)
+
+	if e.results(name) != 1 {
+		t.Errorf("want 1 result, got %d", e.results(name))
+	}
+
+	// All silenced: a downtime
+	e.am.alerts = []GettableAlert{pod("web", "warning", "silence-1"), pod("api", "critical", "silence-1")}
+	e.poller.Poll(ctx)
+
+	if len(e.icinga.downtimes) != 1 {
+		t.Errorf("want a downtime when all alerts are silenced, got %v", e.icinga.downtimes)
+	}
+
+	// One alert left: the service shrinks, it is not resolved
+	e.am.alerts = []GettableAlert{pod("web", "warning")}
+	e.am.silences = nil
+	e.poller.Poll(ctx)
+
+	svc = e.alertServices(t)["KubePodCrashLooping"]
+	if svc["state"] != 1.0 || len(svc["vars"].(map[string]any)["alerts"].(map[string]any)) != 1 || len(e.icinga.downtimes) != 0 {
+		t.Errorf("unexpected service %v, downtimes %v", svc, e.icinga.downtimes)
+	}
+
+	// All gone: resolved after two polls, and the alerts are forgotten
+	e.am.alerts = nil
+	e.poller.Poll(ctx)
+	e.poller.Poll(ctx)
+
+	svc = e.alertServices(t)["KubePodCrashLooping"]
+	if svc["state"] != 0.0 || len(svc["vars"].(map[string]any)["alerts"].(map[string]any)) != 0 {
+		t.Errorf("want OK without alerts, got %v", svc)
+	}
+}

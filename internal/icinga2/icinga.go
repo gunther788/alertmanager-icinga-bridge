@@ -29,6 +29,12 @@ const (
 	icingaRemoveDowntimeEndpoint           = "/v1/actions/remove-downtime/"
 )
 
+// keyAttrs is the attributes key of API request bodies
+const keyAttrs = "attrs"
+
+// unmodifiableServiceAttrs cannot be changed on an existing service
+var unmodifiableServiceAttrs = []string{"host_name", "zone"}
+
 var (
 	ErrNotFound            = errors.New("no objects found")
 	ErrNoEndpointReachable = errors.New("no Icinga endpoint reachable")
@@ -154,6 +160,11 @@ func (c *Client) ProcessCheckResult(ctx context.Context, action Action) error {
 	errStatus := checkStatus(res)
 	if errStatus != nil {
 		return errStatus
+	}
+
+	errResults := checkResults(res)
+	if errResults != nil {
+		return errResults
 	}
 
 	c.logger.Debug("Processed CheckResult at Icinga API", "component", "icinga")
@@ -359,6 +370,11 @@ func (c *Client) CreateService(ctx context.Context, service Service) error {
 		return errStatus
 	}
 
+	errResults := checkResults(res)
+	if errResults != nil {
+		return errResults
+	}
+
 	c.logger.Debug("Created service at Icinga API", "component", "icinga")
 
 	return nil
@@ -368,12 +384,29 @@ func (c *Client) CreateService(ctx context.Context, service Service) error {
 func (c *Client) UpdateService(ctx context.Context, service Service) error {
 	c.logger.Debug("Updating service at Icinga API", "component", "icinga")
 
-	serviceUpdate := ServiceCreate{Attrs: service}
+	path := icingaServiceEndpoint + service.FullName()
+
 	// Strip "name" from update payload
-	serviceUpdate.Attrs.Name = ""
+	service.Name = ""
 
-	data, errMarshal := json.Marshal(serviceUpdate)
+	attrsJSON, errMarshal := json.Marshal(service)
+	if errMarshal != nil {
+		return fmt.Errorf("error encoding request: %w", errMarshal)
+	}
 
+	var attrs map[string]any
+
+	errMarshal = json.Unmarshal(attrsJSON, &attrs)
+	if errMarshal != nil {
+		return fmt.Errorf("error encoding request: %w", errMarshal)
+	}
+
+	// Icinga refuses to modify these; they are only set when the service is created
+	for _, attr := range unmodifiableServiceAttrs {
+		delete(attrs, attr)
+	}
+
+	data, errMarshal := json.Marshal(map[string]any{keyAttrs: attrs})
 	if errMarshal != nil {
 		return fmt.Errorf("error encoding request: %w", errMarshal)
 	}
@@ -384,7 +417,7 @@ func (c *Client) UpdateService(ctx context.Context, service Service) error {
 		return errReq
 	}
 
-	res, errDo := c.Do(req, icingaServiceEndpoint+service.FullName())
+	res, errDo := c.Do(req, path)
 
 	if errDo != nil {
 		return errDo
@@ -395,6 +428,11 @@ func (c *Client) UpdateService(ctx context.Context, service Service) error {
 	errStatus := checkStatus(res)
 	if errStatus != nil {
 		return errStatus
+	}
+
+	errResults := checkResults(res)
+	if errResults != nil {
+		return errResults
 	}
 
 	c.logger.Debug("Updated service at Icinga API", "component", "icinga")
@@ -431,6 +469,11 @@ func (c *Client) DeleteService(ctx context.Context, name string) error {
 	errStatus := checkStatus(res)
 	if errStatus != nil {
 		return errStatus
+	}
+
+	errResults := checkResults(res)
+	if errResults != nil {
+		return errResults
 	}
 
 	c.logger.Debug("Deleted service at Icinga API", "component", "icinga")
@@ -497,7 +540,7 @@ func (c *Client) CreateHost(ctx context.Context, name string, templates []string
 
 	data, errMarshal := json.Marshal(map[string]any{
 		"templates": templates,
-		"attrs":     attrs,
+		keyAttrs:    attrs,
 	})
 
 	if errMarshal != nil {
@@ -525,6 +568,11 @@ func (c *Client) CreateHost(ctx context.Context, name string, templates []string
 	errStatus := checkStatus(res)
 	if errStatus != nil {
 		return errStatus
+	}
+
+	errResults := checkResults(res)
+	if errResults != nil {
+		return errResults
 	}
 
 	c.logger.Debug("Created host at Icinga API", "component", "icinga", "host", name)
@@ -559,6 +607,11 @@ func (c *Client) DeleteHost(ctx context.Context, name string) error {
 		return errStatus
 	}
 
+	errResults := checkResults(res)
+	if errResults != nil {
+		return errResults
+	}
+
 	c.logger.Debug("Deleted host at Icinga API", "component", "icinga", "host", name)
 
 	return nil
@@ -574,7 +627,7 @@ func (c *Client) GetServiceStates(ctx context.Context, filter string) ([]Service
 
 	body := map[string]any{
 		"filter": filter,
-		"attrs":  []string{"name", "host_name", "state", "last_state_change", "downtime_depth", "vars", "last_check_result"},
+		keyAttrs: []string{"name", "host_name", "state", "last_state_change", "downtime_depth", "vars", "last_check_result"},
 	}
 
 	err := c.query(ctx, icingaServiceEndpoint, body, &result)
@@ -614,6 +667,11 @@ func (c *Client) GetDowntimes(ctx context.Context, filter string) ([]Downtime, e
 // ScheduleDowntime schedules a downtime
 func (c *Client) ScheduleDowntime(ctx context.Context, downtime ScheduleDowntime) error {
 	return c.action(ctx, icingaScheduleDowntimeEndpoint, downtime)
+}
+
+// UpdateServiceAttrs modifies attributes of a service, e.g. {"vars.alerts": {}}
+func (c *Client) UpdateServiceAttrs(ctx context.Context, fullName string, attrs map[string]any) error {
+	return c.action(ctx, icingaServiceEndpoint+fullName, map[string]any{keyAttrs: attrs})
 }
 
 // RemoveDowntime removes the downtime with the given full name ("host!service!name")
@@ -687,7 +745,12 @@ func (c *Client) action(ctx context.Context, path string, body any) error {
 		return ErrNotFound
 	}
 
-	return checkStatus(res)
+	errStatus := checkStatus(res)
+	if errStatus != nil {
+		return errStatus
+	}
+
+	return checkResults(res)
 }
 
 // newQueryRequest returns a query with a JSON body (filter, attrs). It is sent as POST with
@@ -721,6 +784,33 @@ func checkStatus(res *http.Response) error {
 	}
 
 	return &StatusError{StatusCode: res.StatusCode, Body: readErrorBody(res)}
+}
+
+// checkResults returns an error if Icinga reports a failed object in a successful response:
+// actions and object changes answer HTTP 200 with a result per object, e.g.
+// {"results":[{"code":500,"status":"Attribute 'host_name' could not be set: ..."}]}
+func checkResults(res *http.Response) error {
+	var body struct {
+		Results []struct {
+			Code   float64 `json:"code"`
+			Name   string  `json:"name"`
+			Status string  `json:"status"`
+			Errors []any   `json:"errors"`
+		} `json:"results"`
+	}
+
+	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+
+	// An empty or unexpected body leaves no results to check
+	_ = json.Unmarshal(data, &body)
+
+	for _, r := range body.Results {
+		if r.Code >= 400 {
+			return &StatusError{StatusCode: int(r.Code), Body: strings.TrimSpace(fmt.Sprintf("%s: %s %v", r.Name, r.Status, r.Errors))}
+		}
+	}
+
+	return nil
 }
 
 // readErrorBody reads a short excerpt of the response body and closes it

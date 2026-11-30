@@ -304,3 +304,48 @@ func TestQueriesUseMethodOverride(t *testing.T) {
 		t.Fatalf("want %q, got %q", want, seen)
 	}
 }
+
+func TestUpdateService_RejectedAttributes(t *testing.T) {
+	var got map[string]any
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+
+		attrs, _ := got["attrs"].(map[string]any)
+		if _, ok := attrs["host_name"]; ok {
+			// What Icinga answers: HTTP 200, the failure is in the results
+			_, _ = w.Write([]byte(`{"results":[{"code":500,"name":"h!s","status":"Attribute 'host_name' could not be set: Error: Attribute cannot be modified.","type":"Service"}]}`))
+			return
+		}
+
+		_, _ = w.Write([]byte(`{"results":[{"code":200,"name":"h!s","status":"Attributes updated.","type":"Service"}]}`))
+	}))
+	defer ts.Close()
+
+	c := NewClient(testConfig(ts.URL), testLogger())
+
+	err := c.UpdateService(context.Background(), Service{Name: "s", HostName: "h", Zone: "z", Vars: Vars{"a": "b"}})
+	if err != nil {
+		t.Fatalf("host_name and zone must not be sent, got %v (body %v)", err, got)
+	}
+
+	attrs, _ := got["attrs"].(map[string]any)
+	if _, ok := attrs["zone"]; ok || attrs["vars.a"] != "b" {
+		t.Errorf("unexpected body %v", got)
+	}
+
+	// A failure in the results is an error
+	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[{"code":500,"name":"h!s","status":"Attribute 'x' could not be set"}]}`))
+	}))
+	defer ts2.Close()
+
+	c = NewClient(testConfig(ts2.URL), testLogger())
+
+	err = c.UpdateServiceAttrs(context.Background(), "h!s", map[string]any{"x": 1})
+
+	var statusErr *StatusError
+	if !errors.As(err, &statusErr) || statusErr.StatusCode != 500 || !strings.Contains(err.Error(), "could not be set") {
+		t.Fatalf("want the failure from the results, got %v", err)
+	}
+}

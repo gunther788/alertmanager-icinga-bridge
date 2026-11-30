@@ -148,11 +148,9 @@ func TestCLI(t *testing.T) {
 					t.Errorf("KeepFor mismatch; want=%q, got=%q", wantKeepFor, got.KeepFor)
 				}
 
-				wantAlertFingerprintExcludes := "severity"
-				if l := len(got.AlertFingerprintExcludes); l != 1 {
-					t.Errorf("AlertFingerprintExcludes mismatch; want=%d entries, got=%d", 1, l)
-				} else if wantAlertFingerprintExcludes != got.AlertFingerprintExcludes[0] {
-					t.Errorf("AlertFingerprintExcludes mismatch; want=%q, got=%q", wantAlertFingerprintExcludes, got.AlertFingerprintExcludes[0])
+				wantNotes := []string{"summary", "description"}
+				if strings.Join(got.NotesTextAnnotations, ",") != strings.Join(wantNotes, ",") {
+					t.Errorf("NotesTextAnnotations mismatch; want=%q, got=%q", wantNotes, got.NotesTextAnnotations)
 				}
 			},
 		},
