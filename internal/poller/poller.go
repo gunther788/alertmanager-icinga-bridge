@@ -7,7 +7,9 @@
 package poller
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -36,7 +38,9 @@ var silenceIDPattern = regexp.MustCompile(`\(silence ([0-9A-Za-z-]+)\)`)
 // Handler turns alerts into Icinga check results; implemented by api.Listener
 type Handler interface {
 	PlanAlert(ctx context.Context, alert *api.Alert) (api.Plan, error)
+	InstanceOf(alert *api.Alert, plan api.Plan) api.Instance
 	ApplyPlan(ctx context.Context, plan api.Plan, alert *api.Alert) error
+	Lock(fullName string) func()
 }
 
 // ClusterSource provides the cluster hosts; implemented by hosts.Inventory
@@ -52,6 +56,7 @@ type IcingaClient interface {
 	GetService(ctx context.Context, name string) (icinga2.Service, error)
 	CreateService(ctx context.Context, service icinga2.Service) error
 	ProcessCheckResult(ctx context.Context, action icinga2.Action) error
+	UpdateServiceAttrs(ctx context.Context, fullName string, attrs map[string]any) error
 	GetDowntimes(ctx context.Context, filter string) ([]icinga2.Downtime, error)
 	ScheduleDowntime(ctx context.Context, downtime icinga2.ScheduleDowntime) error
 	RemoveDowntime(ctx context.Context, fullName string) error
@@ -253,6 +258,8 @@ type reconciliation struct {
 
 	seen     map[string]struct{}
 	silenced map[string][]string // service full name -> silence IDs
+	groups   map[string]*group   // service full name -> its alerts
+	order    []string
 	stats    struct{ alerts, silenced, submitted, unchanged, failed, resolved int }
 }
 
@@ -278,9 +285,14 @@ func (r *reconciliation) run(ctx context.Context) {
 
 	r.seen = make(map[string]struct{}, len(alerts))
 	r.silenced = map[string][]string{}
+	r.groups = map[string]*group{}
 
 	for i := range alerts {
 		r.alert(ctx, log, &alerts[i])
+	}
+
+	for _, name := range r.order {
+		r.service(ctx, log, name, r.groups[name])
 	}
 
 	r.resolveMissing(ctx, log)
@@ -298,7 +310,14 @@ func (r *reconciliation) run(ctx context.Context) {
 		"submitted", r.stats.submitted, "unchanged", r.stats.unchanged, "resolved", r.stats.resolved, "failed", r.stats.failed)
 }
 
-// alert submits the result of one active alert unless Icinga already shows it
+// group holds the polled alerts of one service
+type group struct {
+	plan      api.Plan
+	alert     *api.Alert
+	instances map[string]api.Instance
+}
+
+// alert adds an active alert to its service (host check alerts are submitted directly)
 func (r *reconciliation) alert(ctx context.Context, log *slog.Logger, ga *GettableAlert) {
 	r.stats.alerts++
 
@@ -334,28 +353,79 @@ func (r *reconciliation) alert(ctx context.Context, log *slog.Logger, ga *Gettab
 
 	if len(ga.Status.SilencedBy) > 0 {
 		r.stats.silenced++
-
-		if !plan.HostCheck {
-			r.silenced[name] = ga.Status.SilencedBy
-		}
 	}
 
-	if current, ok := r.states[name]; ok && !plan.HostCheck && !plan.Heartbeat &&
-		current.LastCheckResult != nil && int(current.State) == int(plan.ExitStatus) && current.Output() == plan.PluginOutput {
+	if plan.HostCheck {
+		r.submit(ctx, log, name, plan, alert)
+		return
+	}
+
+	g, ok := r.groups[name]
+	if !ok {
+		g = &group{instances: map[string]api.Instance{}}
+		r.groups[name] = g
+		r.order = append(r.order, name)
+	}
+
+	inst := r.p.handler.InstanceOf(alert, plan)
+	inst.SilencedBy = ga.Status.SilencedBy
+
+	g.plan, g.alert = plan, alert
+	g.instances[api.InstanceKey(alert)] = inst
+}
+
+// service submits the aggregated result of a service unless Icinga already shows it
+func (r *reconciliation) service(ctx context.Context, log *slog.Logger, name string, g *group) {
+	plan := api.Aggregate(g.plan, g.instances, "")
+
+	// A downtime only while all of the service's alerts are silenced
+	var silences []string
+
+	for _, inst := range g.instances {
+		if len(inst.SilencedBy) == 0 {
+			silences = nil
+			break
+		}
+
+		silences = append(silences, inst.SilencedBy...)
+	}
+
+	if len(silences) > 0 {
+		r.silenced[name] = silences
+	}
+
+	if current, ok := r.states[name]; ok && !plan.Heartbeat && current.LastCheckResult != nil &&
+		int(current.State) == int(plan.ExitStatus) && current.Output() == plan.PluginOutput &&
+		sameInstances(api.InstancesFromVars(current.Vars), g.instances) {
 		r.stats.unchanged++
 		return
 	}
 
+	unlock := r.p.handler.Lock(name)
+	defer unlock()
+
+	r.submit(ctx, log, name, plan, g.alert)
+}
+
+func (r *reconciliation) submit(ctx context.Context, log *slog.Logger, name string, plan api.Plan, alert *api.Alert) {
 	errApply := r.p.handler.ApplyPlan(ctx, plan, alert)
 	if errApply != nil {
 		r.stats.failed++
 
-		log.Error("Could not submit polled alert", "alertname", labels["alertname"], "service", name, "error", errApply.Error())
+		log.Error("Could not submit polled alert", "alertname", alert.Labels["alertname"], "service", name, "error", errApply.Error())
 
 		return
 	}
 
 	r.stats.submitted++
+}
+
+// sameInstances compares the alerts of a service as stored in Icinga
+func sameInstances(a, b map[string]api.Instance) bool {
+	x, errX := json.Marshal(a)
+	y, errY := json.Marshal(b)
+
+	return errX == nil && errY == nil && bytes.Equal(x, y)
 }
 
 // owns reports whether a service belongs to this target: an alert service of its cluster
@@ -399,6 +469,12 @@ func (r *reconciliation) resolveMissing(ctx context.Context, log *slog.Logger) {
 			log.Error("Could not resolve service", "service", name, "error", err.Error())
 
 			continue
+		}
+
+		// Forget the alerts, so a later webhook notification does not bring them back
+		errVars := r.p.icinga.UpdateServiceAttrs(ctx, name, map[string]any{"vars." + api.VarAlerts: map[string]any{}})
+		if errVars != nil {
+			log.Warn("Could not clear the alerts of a resolved service", "service", name, "error", errVars.Error())
 		}
 
 		delete(r.missing, name)

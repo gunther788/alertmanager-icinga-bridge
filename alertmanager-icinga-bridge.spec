@@ -34,7 +34,7 @@ export GOSUMDB="${GOSUMDB:-sum.golang.org}" \
 if [ -d vendor ]; then export GOFLAGS="-mod=vendor -trimpath"; else export GOFLAGS="-mod=readonly -trimpath"; fi
 
 Name:           alertmanager-icinga-bridge
-Version:        0.5.0
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        Bridge from Prometheus Alertmanager webhooks to Icinga 2
 
@@ -141,6 +141,15 @@ exit 0
 %dir %attr(0750,root,%{name}) %{_sysconfdir}/%{name}
 
 %changelog
+* Mon Nov 30 2026 alertmanager-icinga-bridge maintainers - 0.6.0-1
+- One service per alertname and host, named after the alertname, with all
+  its firing alerts in vars.alerts: worst state, a line per alert,
+  shared labels/annotations as variables; --alert-fingerprint-excludes
+  is gone; notes from the summary annotation
+- Fix: updates of existing services were rejected by Icinga (host_name
+  cannot be modified) without an error; failures reported in Icinga's
+  results are now errors
+
 * Sun Nov 29 2026 alertmanager-icinga-bridge maintainers - 0.5.0-1
 - Hosts are managed in Icinga: the bridge reads the hosts with
   vars.cluster (and vars.project, vars.project_id) and only attaches

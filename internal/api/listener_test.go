@@ -111,107 +111,6 @@ func TestListener_handleHealthy_WithOK(t *testing.T) {
 	}
 }
 
-func TestGenerateServiceName(t *testing.T) {
-	defaultExcludes := map[string]struct{}{
-		"severity": struct{}{},
-	}
-	testCases := map[string]struct {
-		haveId       string
-		haveAlert    Alert
-		haveExcludes map[string]struct{}
-		wantName     string
-	}{
-		"no excludes match (resolved)": {
-			haveId: "unittest",
-			haveAlert: Alert{
-				Status: "resolved",
-				Labels: map[string]string{
-					"alertname": "example",
-				},
-			},
-			haveExcludes: defaultExcludes,
-			wantName:     "example_5ffb3b3c756e0110",
-		},
-		"no excludes match (firing)": {
-			haveId: "unittest",
-			haveAlert: Alert{
-				Status: "firing",
-				Labels: map[string]string{
-					"alertname": "example",
-				},
-			},
-			haveExcludes: defaultExcludes,
-			wantName:     "example_5ffb3b3c756e0110",
-		},
-		"excluded labels (resolved)": {
-			haveId: "unittest",
-			haveAlert: Alert{
-				Status: "resolved",
-				Labels: map[string]string{
-					"alertname": "ExcludedLabels",
-					"severity":  "warning",
-					"priority":  "P7",
-				},
-			},
-			haveExcludes: map[string]struct{}{
-				"severity": struct{}{},
-				"priority": struct{}{},
-			},
-			wantName: "ExcludedLabels_2765b038f68bebee",
-		},
-		"excluded labels (firing)": {
-			haveId: "unittest",
-			haveAlert: Alert{
-				Status: "firing",
-				Labels: map[string]string{
-					"alertname": "ExcludedLabels",
-					"severity":  "critical",
-					"priority":  "P2",
-				},
-			},
-			haveExcludes: map[string]struct{}{
-				"severity": struct{}{},
-				"priority": struct{}{},
-			},
-			wantName: "ExcludedLabels_2765b038f68bebee",
-		},
-		"checksum (instance1)": {
-			haveId: "unittest",
-			haveAlert: Alert{
-				Status: "resolved",
-				Labels: map[string]string{
-					"alertname": "Checksum",
-					"severity":  "warning",
-					"instance":  "node01.example.com",
-				},
-			},
-			haveExcludes: defaultExcludes,
-			wantName:     "Checksum_e47ab10aa5d742b7",
-		},
-		"checksum (instance2)": {
-			haveId: "unittest",
-			haveAlert: Alert{
-				Status: "resolved",
-				Labels: map[string]string{
-					"alertname": "Checksum",
-					"severity":  "warning",
-					"instance":  "node02.example.com",
-				},
-			},
-			haveExcludes: defaultExcludes,
-			wantName:     "Checksum_3081e49e5c059f29",
-		},
-	}
-	for testName, testCase := range testCases {
-		t.Run(testName, func(t *testing.T) {
-			got := generateServiceName(testCase.haveId, testCase.haveAlert, testCase.haveExcludes)
-			if testCase.wantName != got {
-				t.Fatalf("expected %v, got %v", testCase.wantName, got)
-			}
-		})
-	}
-}
-
 func TestManageIcingaResult_WithService(t *testing.T) {
 	datasetHost := "testdata/host.json"
 	datasetService := "testdata/service.json"
@@ -227,7 +126,7 @@ func TestManageIcingaResult_WithService(t *testing.T) {
 		case "/v1/actions/process-check-result/":
 			w.WriteHeader(http.StatusOK)
 		default:
-			if strings.HasPrefix(r.URL.Path, "/v1/objects/services/unittest!HighCPUUsage_") && r.Method == http.MethodPut {
+			if r.URL.Path == "/v1/objects/services/unittest!HighCPUUsage" && r.Method == http.MethodPut {
 				w.WriteHeader(http.StatusOK)
 				return
 			}

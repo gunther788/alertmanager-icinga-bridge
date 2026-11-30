@@ -81,13 +81,30 @@ func (f *fakeIcinga) object(w http.ResponseWriter, r *http.Request, objects map[
 		}
 
 		attrs, _ := body["attrs"].(map[string]any)
-		attrs["name"] = name
-		objects[name] = attrs
+		objects[name] = map[string]any{"name": name, "vars": map[string]any{}}
+		setAttrs(objects[name], attrs)
 	case http.MethodPost:
 		attrs, _ := body["attrs"].(map[string]any)
-		for k, v := range attrs {
-			objects[name][k] = v
+		setAttrs(objects[name], attrs)
+	}
+}
+
+// setAttrs stores attributes like Icinga: "vars.x" goes to vars, null clears it
+func setAttrs(object, attrs map[string]any) {
+	vars, _ := object["vars"].(map[string]any)
+
+	for k, v := range attrs {
+		if name, ok := strings.CutPrefix(k, "vars."); ok {
+			if v == nil {
+				delete(vars, name)
+			} else {
+				vars[name] = v
+			}
+
+			continue
 		}
+
+		object[k] = v
 	}
 }
 
@@ -231,7 +248,7 @@ func TestManageIcingaResults_ExplicitHostWins(t *testing.T) {
 	}
 
 	for name := range icinga.services {
-		if !strings.HasPrefix(name, "MyHost!Down_") {
+		if name != "MyHost!Down" {
 			t.Errorf("unexpected service %s", name)
 		}
 	}

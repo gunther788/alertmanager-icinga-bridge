@@ -5,9 +5,7 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,7 +42,7 @@ type Listener struct {
 	icingaClient         *icinga2.Client
 	inventory            HostLookup
 	serviceNameValidator *regexp.Regexp
-	fingerprintExcludes  map[string]struct{}
+	locks                serviceLocks
 	severityLevels       map[string]int
 	notesTextGetter      AlertFieldGetter
 	notesURLGetter       AlertFieldGetter
@@ -83,13 +81,6 @@ func NewListener(config *config.Config, logger *slog.Logger, icingaClient *icing
 	} else {
 		l.pluginOutputGetter = AnnotationsGetter(config.PluginOutputAnnotations)
 	}
-
-	l.fingerprintExcludes = make(map[string]struct{}, len(config.AlertFingerprintExcludes)+1)
-	for _, e := range config.AlertFingerprintExcludes {
-		l.fingerprintExcludes[e] = struct{}{}
-	}
-
-	l.fingerprintExcludes["severity"] = struct{}{}
 
 	l.severityLevels = map[string]int{
 		"normal":   0,
@@ -223,6 +214,8 @@ type Plan struct {
 	HostCheck bool
 	// Heartbeat is set for alerts with a "heartbeat" label, which must be submitted every time
 	Heartbeat bool
+	// Instances are the alerts of the service (see Aggregate); stored in vars.alerts
+	Instances map[string]Instance
 }
 
 // FullName returns the Icinga name of the checkable, "host!service" for services
@@ -265,7 +258,8 @@ func (l *Listener) PlanAlert(_ context.Context, alert *Alert) (Plan, error) {
 
 	_, plan.Heartbeat = alert.Labels["heartbeat"]
 
-	plan.ServiceName = generateServiceName(l.config.ID, *alert, l.fingerprintExcludes)
+	// All alerts with the same alertname on a host share one service
+	plan.ServiceName = displayName
 
 	if !l.serviceNameValidator.MatchString(plan.ServiceName) {
 		return plan, fmt.Errorf("service name '%v' does not match Icinga constraints", plan.ServiceName)
@@ -278,20 +272,13 @@ func (l *Listener) PlanAlert(_ context.Context, alert *Alert) (Plan, error) {
 	return plan, nil
 }
 
-// HandleAlert creates or updates the Icinga object for an alert and submits its check result
-func (l *Listener) HandleAlert(ctx context.Context, alert *Alert) error {
-	ctxIcinga, cancel := context.WithTimeout(ctx, alertTimeout)
-	defer cancel()
-
-	plan, errPlan := l.PlanAlert(ctxIcinga, alert)
-	if errPlan != nil {
-		return errPlan
-	}
-
-	return l.ApplyPlan(ctxIcinga, plan, alert)
+// Lock serializes the changes to one service; call the returned function to unlock
+func (l *Listener) Lock(fullName string) func() {
+	return l.locks.lock(fullName)
 }
 
-// ApplyPlan creates or updates the service of a planned result and submits the result
+// ApplyPlan creates or updates the service of a planned (and aggregated) result and submits
+// the result. The caller holds Lock for the service.
 func (l *Listener) ApplyPlan(ctx context.Context, plan Plan, alert *Alert) error {
 	icingaAction := icinga2.Action{
 		ExitStatus:   plan.ExitStatus,
@@ -306,7 +293,13 @@ func (l *Listener) ApplyPlan(ctx context.Context, plan Plan, alert *Alert) error
 	} else {
 		l.logger.Debug("Using service check for process-check-result", "component", "listener", "host", plan.HostName, "alert", alert)
 
-		svc, errUpsert := l.updateOrCreateService(ctx, plan.HostName, plan.ServiceName, plan.DisplayName, plan.ExitStatus, *alert)
+		// The service's variables and notes come from what its alerts share
+		rep := *alert
+		if len(plan.Instances) > 0 {
+			rep = representative(plan.Instances)
+		}
+
+		svc, errUpsert := l.updateOrCreateService(ctx, plan, rep)
 
 		if errUpsert != nil {
 			return errUpsert
@@ -378,26 +371,107 @@ func (l *Listener) handleIncomingAlert(w http.ResponseWriter, r *http.Request) {
 }
 
 // manageIcingaResults talks to the Icinga API to manage the results for the incoming alerts.
-// A failing alert does not stop the others; all errors are returned together so that
-// Alertmanager retries the notification.
+// Alerts for the same service are merged into it together. A failing service does not stop
+// the others; all errors are returned together so that Alertmanager retries the notification.
 func (l *Listener) manageIcingaResults(ctx context.Context, payload WebhookPayload) error {
 	l.logger.Debug("Managing Icinga results", "component", "listener", "alerts", len(payload.Alerts))
 
 	var errs []error
 
+	groups := map[string][]planned{}
+	order := []string{}
+
 	for i := range payload.Alerts {
 		alert := &payload.Alerts[i]
 
-		errAlert := l.manageAlert(ctx, alert)
-		if errAlert != nil {
-			l.logger.Error("Could not handle alert", "component", "listener", "alertname", alert.Labels["alertname"], "labels", alert.Labels, "error", errAlert.Error())
-			errs = append(errs, fmt.Errorf("alert %s: %w", alert.Labels["alertname"], errAlert))
+		plan, errPlan := l.PlanAlert(ctx, alert)
+		if errPlan != nil {
+			l.logger.Error("Could not handle alert", "component", "listener", "alertname", alert.Labels["alertname"], "labels", alert.Labels, "error", errPlan.Error())
+			errs = append(errs, fmt.Errorf("alert %s: %w", alert.Labels["alertname"], errPlan))
+
+			continue
+		}
+
+		name := plan.FullName()
+		if _, ok := groups[name]; !ok {
+			order = append(order, name)
+		}
+
+		groups[name] = append(groups[name], planned{plan: plan, alert: alert})
+	}
+
+	for _, name := range order {
+		errGroup := l.applyWebhookGroup(ctx, name, groups[name])
+		if errGroup != nil {
+			alertname := groups[name][0].alert.Labels["alertname"]
+
+			l.logger.Error("Could not handle alert", "component", "listener", "alertname", alertname, "service", name, "error", errGroup.Error())
+			errs = append(errs, fmt.Errorf("alert %s: %w", alertname, errGroup))
 		}
 	}
 
 	l.logger.Debug("Managed Icinga results", "component", "listener")
 
 	return errors.Join(errs...)
+}
+
+// planned is an alert with its planned result
+type planned struct {
+	plan  Plan
+	alert *Alert
+}
+
+// applyWebhookGroup merges the webhook alerts of one service into its vars.alerts
+// (firing alerts are added or updated, resolved ones removed) and submits the result
+func (l *Listener) applyWebhookGroup(ctx context.Context, name string, entries []planned) error {
+	ctx, cancel := context.WithTimeout(ctx, alertTimeout)
+	defer cancel()
+
+	if entries[0].plan.HostCheck {
+		for _, e := range entries {
+			errApply := l.ApplyPlan(ctx, e.plan, e.alert)
+			if errApply != nil {
+				return errApply
+			}
+		}
+
+		return nil
+	}
+
+	unlock := l.Lock(name)
+	defer unlock()
+
+	existing, errGet := l.icingaClient.GetService(ctx, name)
+	if errGet != nil && !errors.Is(errGet, icinga2.ErrNotFound) {
+		return fmt.Errorf("could not fetch service from Icinga: %w", errGet)
+	}
+
+	instances := InstancesFromVars(existing.Vars)
+
+	var resolvedText string
+
+	for _, e := range entries {
+		key := InstanceKey(e.alert)
+
+		if e.alert.Status == alertStatusResolved {
+			delete(instances, key)
+
+			resolvedText = e.plan.PluginOutput
+
+			continue
+		}
+
+		instances[key] = l.InstanceOf(e.alert, e.plan)
+	}
+
+	// Nothing fires and there is nothing to resolve
+	if errors.Is(errGet, icinga2.ErrNotFound) && len(instances) == 0 {
+		return nil
+	}
+
+	last := entries[len(entries)-1]
+
+	return l.ApplyPlan(ctx, Aggregate(last.plan, instances, resolvedText), last.alert)
 }
 
 // hostFor returns the Icinga host for an alert and whether it is an explicitly named
@@ -425,15 +499,8 @@ func (l *Listener) hostFor(alert *Alert) (string, bool, error) {
 	return l.config.IcingaHostname, false, nil
 }
 
-// manageAlert handles a single alert from a webhook
-func (l *Listener) manageAlert(ctx context.Context, alert *Alert) error {
-	l.logger.Debug("Handling alert", "component", "listener", "alert", alert)
-
-	return l.HandleAlert(ctx, alert)
-}
-
 // updateOrCreateService either updates an existing service or creates a new service
-func (l *Listener) updateOrCreateService(ctx context.Context, hostName, serviceName, displayName string, exitCode icinga2.ExitStatus, alert Alert) (icinga2.Service, error) {
+func (l *Listener) updateOrCreateService(ctx context.Context, plan Plan, alert Alert) (icinga2.Service, error) {
 	heartbeatInterval := time.Duration(-1)
 
 	if val, ok := alert.Labels["heartbeat"]; ok {
@@ -451,10 +518,16 @@ func (l *Listener) updateOrCreateService(ctx context.Context, hostName, serviceN
 		heartbeatInterval = interval
 	}
 
-	svc := l.prepareService(hostName, serviceName, displayName, alert, exitCode, heartbeatInterval)
+	svc := l.prepareService(plan.HostName, plan.ServiceName, plan.DisplayName, alert, plan.ExitStatus, heartbeatInterval)
+	svc.Vars[VarAlerts] = plan.Instances
+
+	if plan.Instances == nil {
+		svc.Vars[VarAlerts] = map[string]Instance{}
+	}
+
 	svcFullname := svc.FullName()
 
-	_, errGet := l.icingaClient.GetService(ctx, svcFullname)
+	existing, errGet := l.icingaClient.GetService(ctx, svcFullname)
 
 	// There was an error, either no object or something went wrong
 	if errGet != nil {
@@ -474,6 +547,13 @@ func (l *Listener) updateOrCreateService(ctx context.Context, hostName, serviceN
 		}
 
 		return svc, fmt.Errorf("update to fetch service status from Icinga: %w", errGet)
+	}
+
+	// Labels and annotations the alerts no longer share are cleared
+	for k := range existing.Vars {
+		if _, ok := svc.Vars[k]; !ok && (strings.HasPrefix(k, "label_") || strings.HasPrefix(k, "annotation_")) {
+			svc.Vars[k] = nil
+		}
 	}
 
 	// We got a service in Icinga that we can update
@@ -566,19 +646,6 @@ func withCluster(text string, labels map[string]string) string {
 	}
 
 	return emptyClusterPattern.ReplaceAllLiteralString(text, "on cluster "+cluster+".")
-}
-
-// generateServiceName generates a unique internal service name used for Icinga
-// Uses the instance's OD to ensure we accidentally touch another instance's services
-func generateServiceName(id string, alert Alert, labelExcludes map[string]struct{}) string {
-	hash := sha256.New()
-	hash.Write([]byte(id))
-	hash.Write([]byte(mapToStableString(alert.Labels, labelExcludes)))
-	labelhash := hex.EncodeToString(hash.Sum(nil))[:16] // 16 characters
-	serviceName := alert.Labels["alertname"]
-	serviceName = fmt.Sprintf("%v_%v", serviceName, labelhash)
-
-	return serviceName
 }
 
 // mapToStableString converts a map of alert labels to a string

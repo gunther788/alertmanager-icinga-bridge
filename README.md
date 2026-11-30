@@ -32,8 +32,8 @@ The bridge puts each alert on a host:
 
 The bridge creates and maintains services, never hosts:
 
-* **A service per alert** on its host (state from the `severity` label), removed again some time after it
-  turned OK.
+* **A service per alertname** on each host, e.g. `xraydmz2-system!KubePodCrashLooping`, with all firing
+  alerts of that name (state from their `severity` labels), removed again some time after it turned OK.
 * **`<cluster host>!alertmanager`** for each cluster host with `vars.alertmanager`: whether that
   Alertmanager can be polled.
 * **`alertmanager-bridge!heartbeat`**: turns CRITICAL when the bridge stops.
@@ -186,8 +186,8 @@ Every `--poll-interval` (default 1m), for each Alertmanager (`--poll-concurrency
 * **Gone alerts**: a non-OK service of this Alertmanager whose alert was missing in `--poll-resolve-after`
   polls in a row (default 2) is set to OK. Nothing is resolved while the Alertmanager cannot be polled.
 * **Silences** become fixed downtimes until the silence ends, with the author
-  `alertmanager-icinga-bridge/<id>` and the silence in the comment; downtimes of expired or deleted
-  silences are removed (`--no-poll-silences` turns this off).
+  `alertmanager-icinga-bridge/<id>` and the silence in the comment, once all alerts of a service are
+  silenced; downtimes of expired or deleted silences are removed (`--no-poll-silences` turns this off).
 * **Reachability**: the service `alertmanager` on the cluster host is OK with the number of alerts as
   perfdata, CRITICAL (hard after 3 failed polls) if the Alertmanager cannot be polled, and UNKNOWN if the
   bridge stops polling. Remove it by hand when you remove `vars.alertmanager`.
@@ -229,8 +229,26 @@ HTTP 500, so Alertmanager retries the notification.
 
 ## Alerts and services
 
-Each alert becomes a service on its host, named `<alertname>_<hash of the labels>` (the labels in
-`--alert-fingerprint-excludes`, default `severity`, are left out of the hash).
+All alerts with the same `alertname` on a host share one service named after it, e.g.
+`KubePodCrashLooping` for the crash looping pods of a project. The service holds its alerts in
+`vars.alerts`, by Alertmanager fingerprint (state, text, labels, annotations), and shows them together:
+
+* **State**: the worst state of its firing alerts (CRITICAL, UNKNOWN, WARNING); silenced alerts only count
+  if all of them are silenced. OK once all alerts are resolved.
+* **Output**: with one alert its text; with several, the text of the worst one followed by `(+N more)`, then
+  a line per alert, e.g.
+
+  ```
+  Pod default/api is crash looping on cluster xraydmz2. (+1 more)
+  [CRITICAL] Pod default/api is crash looping on cluster xraydmz2.
+  [WARNING] Pod default/web is crash looping on cluster xraydmz2.
+  ```
+
+* **Variables and notes**: from the labels and annotations all its alerts share; those that differ (e.g.
+  `pod`) are only in `vars.alerts`.
+
+Webhook notifications are merged into `vars.alerts` (firing alerts are added, resolved ones removed);
+polling replaces it with the alerts the Alertmanager reports.
 
 Alert fields:
 * `generatorURL`: the service's `action_url`
@@ -242,9 +260,11 @@ Alert labels:
   `--custom-severity-levels` (e.g. `info=0`); others become UNKNOWN (**required**)
 
 Alert annotations:
-* `description`: the plugin output (`--plugin-output-annotations`, default `description,message`: the
-  first one the alert has) and the service's `notes` (`--notes-text-annotations`)
-* `message`: the plugin output of alerts without a `description`
+* `description`: the alert's text in the plugin output (`--plugin-output-annotations`, default
+  `description,message`: the first one the alert has)
+* `message`: the text of alerts without a `description`
+* `summary`: the service's `notes` (`--notes-text-annotations`, default `summary,description`: the first
+  one all alerts of the service share)
 * `runbook_url`: the service's `notes_url` (`--notes-url-annotations`)
 
 A plugin output or notes text ending in `on cluster .` gets the alert's `cluster` label inserted
@@ -259,7 +279,8 @@ the alert has. With `--plugin-output-by-states`, the state name is appended to t
 
 ### Custom variables
 
-All alert labels and annotations are set as custom variables, prefixed with `label_` and `annotation_`.
+The labels and annotations all alerts of a service share are set as custom variables, prefixed with
+`label_` and `annotation_` (all of them while the service has a single alert).
 Labels and annotations named `icinga_<type>_<name>` are also set as `<name>`, with the types `number` and
 `string`; an annotation wins over a label of the same name.
 
@@ -423,18 +444,15 @@ Flags:
                                    output of the Icinga service;
                                    the first one the alert has is used
                                    ($ALERTMANAGER_ICINGA_BRIDGE_PLUGINOUTPUT_ANNOTATIONS)
-      --notes-text-annotations=description,...
-                                   List of Annotations to be used to set
-                                   the notes text for the Icinga service
+      --notes-text-annotations=summary,description,...
+                                   Annotations for the notes of
+                                   the Icinga service; the first
+                                   one all its alerts share is used
                                    ($ALERTMANAGER_BRIDGE_NOTES_TEXT_ANNOTATIONS)
       --notes-url-annotations=runbook_url,...
                                    List of Annotations to be used to set
                                    the notes URL for the Icinga service
                                    ($ALERTMANAGER_BRIDGE_NOTES_URL_ANNOTATIONS)
-      --alert-fingerprint-excludes=severity,...
-                                   Alert labels to exclude from calculating
-                                   the fingerprint (can be repeated)
-                                   ($ALERTMANAGER_ICINGA_BRIDGE_ALERT_FINGERPRINT_EXCLUDES)
       --checks-interval=12h        Interval (in seconds) to be used for
                                    Icinga check_interval and retry_interval
                                    ($ALERTMANAGER_ICINGA_BRIDGE_SERVICE_CHECKS_INTERVAL)
