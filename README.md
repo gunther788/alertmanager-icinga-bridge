@@ -36,7 +36,7 @@ The bridge creates and maintains services, never hosts:
   alerts of that name (state from their `severity` labels), removed again some time after it turned OK.
 * **`<cluster host>!alertmanager`** for each cluster host with `vars.alertmanager`: whether that
   Alertmanager can be polled.
-* **`alertmanager-bridge!heartbeat`**: turns CRITICAL when the bridge stops.
+* **`alertmanager-bridge!health`**: turns CRITICAL when the bridge stops.
 * **Downtimes** for silenced alerts.
 
 Every service it creates carries `vars.bridge_uuid = <--id>`: that is how the bridge tells its services
@@ -315,14 +315,15 @@ Every `--gc-interval` (default 15m):
 
 * **Services** of the bridge (`vars.bridge_uuid` matches `--id`) are removed when they are OK and their
   last state change was more than `vars.keep_for` (from `--keep-for`, default 168h, stored in seconds)
-  ago. The bridge's own services (`heartbeat`, `alertmanager`) are kept.
+  ago. The bridge's own services (`health`, `alertmanager`) are kept.
 * **Hosts** are never removed.
 
 ## Self-monitoring
 
-Every `--heartbeat-interval` (default 1m), the bridge submits OK to `alertmanager-bridge!heartbeat`
+Every `--heartbeat-interval` (default 1m), the bridge submits OK to `alertmanager-bridge!health`
 (`--icinga-hostname`, `--heartbeat-service`). The host has to exist; the bridge creates the service if it
-does not, which turns CRITICAL when no heartbeat arrived for three intervals. With polling, every
+does not, which turns CRITICAL when no result arrived for three intervals. A service of the bridge under a
+previous name (`heartbeat` before 0.6.1) is removed by the garbage collection. With polling, every
 Alertmanager's `alertmanager` service shows whether it can be polled.
 
 ## Icinga configuration
@@ -356,7 +357,7 @@ Flags:
                                    ($ALERTMANAGER_ICINGA_BRIDGE_ICINGA_URL)
       --icinga-hostname="alertmanager-bridge"
                                    Icinga host of the bridge itself
-                                   (must exist): heartbeat service
+                                   (must exist): its health service
                                    and alerts without a cluster host
                                    ($ALERTMANAGER_ICINGA_BRIDGE_ICINGA_HOSTNAME)
       --disable-keep-alives        Disable HTTP keepalives
@@ -385,9 +386,9 @@ Flags:
       --heartbeat-interval=1m      Interval for the bridge
                                    self-monitoring service heartbeat
                                    ($ALERTMANAGER_ICINGA_BRIDGE_HEARTBEAT_INTERVAL)
-      --heartbeat-service="heartbeat"
-                                   The name for the bridge
-                                   self-monitoring service
+      --heartbeat-service="health"
+                                   The name of the bridge self-monitoring
+                                   service on --icinga-hostname
                                    ($ALERTMANAGER_ICINGA_BRIDGE_HEARTBEAT_SERVICE)
       --listen-addr="127.0.0.1:8888"
                                    Listening address for the

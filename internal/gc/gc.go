@@ -176,7 +176,7 @@ func (g *GarbageCollector) sendHeartbeat(ctx context.Context) error {
 		ExitStatus:   0,
 		Filter:       fmt.Sprintf("host.name==%q && service.name==%q", svc.HostName, svc.Name),
 		Type:         "Service",
-		PluginOutput: fmt.Sprintf("[OK] Last Alertmanager Bridge heartbeat at: %v", time.Now().Format(time.RFC3339)),
+		PluginOutput: fmt.Sprintf("alertmanager-icinga-bridge %s is running (last heartbeat at %s)", g.config.ID, time.Now().Format(time.RFC3339)),
 	}
 
 	errProcess := g.icingaClient.ProcessCheckResult(ctx, action)
@@ -213,7 +213,7 @@ func (g *GarbageCollector) createBridgeObjects(ctx context.Context) error {
 	errSvc := g.icingaClient.CreateService(ctx, icinga2.Service{
 		Name:               g.config.HeartbeatService,
 		HostName:           g.config.IcingaHostname,
-		DisplayName:        "Alertmanager-Icinga-Bridge heartbeat",
+		DisplayName:        g.config.HeartbeatService,
 		CheckCommand:       "dummy",
 		EnableActiveChecks: true,
 		CheckInterval:      interval,
@@ -238,6 +238,11 @@ func (g *GarbageCollector) createBridgeObjects(ctx context.Context) error {
 
 // removeServiceIfRequired removes the given service if applicable and reports whether it was removed
 func (g *GarbageCollector) removeServiceIfRequired(ctx context.Context, service icinga2.Service) (bool, error) {
+	// A self-monitoring service under a previous name (e.g. "heartbeat" before it became "health")
+	if kind, _ := service.Vars["bridge_kind"].(string); kind == kindHeartbeat && service.FullName() != g.serviceName {
+		return g.removeService(ctx, service)
+	}
+
 	// Services that are not alerts (e.g. the health service of a polled Alertmanager)
 	if kind, ok := service.Vars["bridge_kind"]; ok {
 		g.logger.Debug("Skipping service that is not an alert", "component", "gc", "service", service.Name, "kind", kind)
@@ -261,7 +266,11 @@ func (g *GarbageCollector) removeServiceIfRequired(ctx context.Context, service 
 		return false, nil
 	}
 
-	// Delete service
+	return g.removeService(ctx, service)
+}
+
+// removeService deletes a service
+func (g *GarbageCollector) removeService(ctx context.Context, service icinga2.Service) (bool, error) {
 	svcName := service.FullName()
 	errDel := g.icingaClient.DeleteService(ctx, svcName)
 
