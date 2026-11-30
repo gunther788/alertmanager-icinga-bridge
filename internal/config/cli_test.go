@@ -94,7 +94,7 @@ func TestCLI(t *testing.T) {
 					t.Errorf("HeartbeatInterval mismatch; want=%q, got=%q", wantHeartbeatInterval, got.HeartbeatInterval)
 				}
 
-				wantHeartbeatService := "heartbeat"
+				wantHeartbeatService := "health"
 				if wantHeartbeatService != got.HeartbeatService {
 					t.Errorf("HeartbeatService mismatch; want=%q, got=%q", wantHeartbeatService, got.HeartbeatService)
 				}

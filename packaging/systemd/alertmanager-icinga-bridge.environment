@@ -15,7 +15,7 @@ ALERTMANAGER_ICINGA_BRIDGE_ICINGA_PASSWORD='CHANGEME'
 #ALERTMANAGER_ICINGA_BRIDGE_ICINGA_CA=/var/lib/icinga2/certs/ca.crt
 #ALERTMANAGER_ICINGA_BRIDGE_ICINGA_INSECURE_TLS=false
 
-# The bridge's own host (must exist): heartbeat, alerts without a cluster host
+# The bridge's own host (must exist): its health service, alerts without a cluster host
 #ALERTMANAGER_ICINGA_BRIDGE_ICINGA_HOSTNAME=alertmanager-bridge
 
 # Hosts in Icinga: hosts with vars.cluster (cluster hosts) and with

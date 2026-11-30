@@ -79,9 +79,9 @@ synthetic alert; refresh the page to resolve the alert:
 * http://localhost:9093/#/status
     * http://localhost:8080/icingadb/host?name=alertmanager.localhost
 
-### External Connectivity (heartbeat)
+### External Connectivity (health)
 
 Not an alert in the Prometheus configuration but a heartbeat signal created
 and managed exclusively by the Alertmanager Prometheus Bridge:
 
-* http://localhost:8080/icingadb/service?name=heartbeat&host.name=alertmanager-bridge
+* http://localhost:8080/icingadb/service?name=health&host.name=alertmanager-bridge

@@ -303,3 +303,36 @@ func TestKeepForDuration(t *testing.T) {
 		t.Error("a service OK for an hour must not be kept for 60s")
 	}
 }
+
+func TestGCRemoveService_RenamedHealthService(t *testing.T) {
+	var deleted []string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deleted = append(deleted, r.URL.Path)
+		}
+	}))
+	defer ts.Close()
+
+	config := testConfig(ts.URL)
+	config.HeartbeatService = "health"
+
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	gc := NewGarbageCollector(config, logger, icinga2.NewClient(config, logger))
+
+	for _, name := range []string{"heartbeat", "health"} {
+		_, err := gc.removeServiceIfRequired(context.Background(), icinga2.Service{
+			HostName: "unittest",
+			Name:     name,
+			State:    2,
+			Vars:     icinga2.Vars{"bridge_kind": "heartbeat"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if len(deleted) != 1 || deleted[0] != "/v1/objects/services/unittest!heartbeat" {
+		t.Fatalf("only the old heartbeat service must be removed, got %v", deleted)
+	}
+}

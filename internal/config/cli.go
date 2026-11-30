@@ -86,7 +86,7 @@ type CLI struct {
 
 	// Icinga Client
 	IcingaURL                []string `kong:"required,env='ALERTMANAGER_ICINGA_BRIDGE_ICINGA_URL',help='Icinga API URL (can be repeated)'"`
-	IcingaHostname           string   `kong:"default='alertmanager-bridge',env='ALERTMANAGER_ICINGA_BRIDGE_ICINGA_HOSTNAME',help='Icinga host of the bridge itself (must exist): heartbeat service and alerts without a cluster host'"`
+	IcingaHostname           string   `kong:"default='alertmanager-bridge',env='ALERTMANAGER_ICINGA_BRIDGE_ICINGA_HOSTNAME',help='Icinga host of the bridge itself (must exist): its health service and alerts without a cluster host'"`
 	DisableKeepAlives        bool     `kong:"default=false,env='ALERTMANAGER_ICINGA_BRIDGE_DISABLE_KEEPALIVES',help='Disable HTTP keepalives'"`
 	DisplayNameAsServiceName bool     `kong:"default=false,env='ALERTMANAGER_ICINGA_BRIDGE_DISPLAY_NAME_AS_SERVICE_NAME',help='Set the Icinga service display name to the generated service name'"`
 	IcingaInsecureTLS        bool     `kong:"default=false,env='ALERTMANAGER_ICINGA_BRIDGE_ICINGA_INSECURE_TLS',help='Skip Icinga TLS verification'"`
@@ -99,7 +99,7 @@ type CLI struct {
 	// Garbage Collector
 	GCInterval        time.Duration `kong:"default='15m',env='ALERTMANAGER_ICINGA_BRIDGE_GC_INTERVAL',help='Interval to check for and remove created services'"`
 	HeartbeatInterval time.Duration `kong:"default='1m',env='ALERTMANAGER_ICINGA_BRIDGE_HEARTBEAT_INTERVAL',help='Interval for the bridge self-monitoring service heartbeat'"`
-	HeartbeatService  string        `kong:"default='heartbeat',env='ALERTMANAGER_ICINGA_BRIDGE_HEARTBEAT_SERVICE',help='The name for the bridge self-monitoring service'"`
+	HeartbeatService  string        `kong:"default='health',env='ALERTMANAGER_ICINGA_BRIDGE_HEARTBEAT_SERVICE',help='The name of the bridge self-monitoring service on --icinga-hostname'"`
 
 	// Alertmanager Webhook Receiver
 	ListenAddr           string   `kong:"default='127.0.0.1:8888',env='ALERTMANAGER_ICINGA_BRIDGE_LISTEN_ADDR',help='Listening address for the incoming Alertmanager requests'"`
