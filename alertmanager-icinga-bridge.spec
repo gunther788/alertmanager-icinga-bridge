@@ -34,7 +34,7 @@ export GOSUMDB="${GOSUMDB:-sum.golang.org}" \
 if [ -d vendor ]; then export GOFLAGS="-mod=vendor -trimpath"; else export GOFLAGS="-mod=readonly -trimpath"; fi
 
 Name:           alertmanager-icinga-bridge
-Version:        0.6.1
+Version:        0.6.2
 Release:        1%{?dist}
 Summary:        Bridge from Prometheus Alertmanager webhooks to Icinga 2
 
@@ -141,6 +141,9 @@ exit 0
 %dir %attr(0750,root,%{name}) %{_sysconfdir}/%{name}
 
 %changelog
+* Thu Dec 03 2026 alertmanager-icinga-bridge maintainers - 0.6.2-1
+- User agent with version and ID: alertmanager-icinga-bridge/<version> (id <id>)
+
 * Mon Nov 30 2026 alertmanager-icinga-bridge maintainers - 0.6.1-1
 - The bridge's self-monitoring service is called "health" (was
   "heartbeat"); the old one is removed by the garbage collection

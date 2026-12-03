@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/NETWAYS/alertmanager-icinga-bridge/internal/config"
 )
 
 // GettableAlert is an alert as returned by GET /api/v2/alerts
@@ -46,6 +48,8 @@ const maxResponseBytes = 64 << 20
 // AlertmanagerClient reads alerts and silences from the Alertmanager API v2
 type AlertmanagerClient struct {
 	HTTP *http.Client
+	// UserAgent is sent with every request (default: config.DefaultUserAgent)
+	UserAgent string
 }
 
 // Alerts returns the active (including silenced, but not inhibited) alerts
@@ -88,7 +92,13 @@ func (c *AlertmanagerClient) get(ctx context.Context, u string, result any) erro
 	}
 
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "alertmanager-icinga-bridge")
+
+	userAgent := c.UserAgent
+	if userAgent == "" {
+		userAgent = config.DefaultUserAgent
+	}
+
+	req.Header.Set("User-Agent", userAgent)
 
 	res, err := c.HTTP.Do(req)
 	if err != nil {
