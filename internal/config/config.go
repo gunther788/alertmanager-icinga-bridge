@@ -22,7 +22,9 @@ type Config struct {
 	ActiveChecks             bool
 	MaxCheckAttempts         float64
 
-	LogLevel         string
+	LogLevel string
+	// UserAgent is sent to the Icinga and Alertmanager APIs
+	UserAgent        string
 	ID               string
 	CheckCommand     string
 	HeartbeatService string
@@ -186,6 +188,15 @@ func nonEmpty(list []string) []string {
 	}
 
 	return result
+}
+
+// DefaultUserAgent is used when Config.UserAgent is empty
+const DefaultUserAgent = "alertmanager-icinga-bridge"
+
+// BuildUserAgent returns the user agent for a version and bridge ID,
+// e.g. "alertmanager-icinga-bridge/0.6.1 (id k8s)"
+func BuildUserAgent(version, id string) string {
+	return fmt.Sprintf("%s/%s (id %s)", DefaultUserAgent, version, id)
 }
 
 // MapLogLevel returns the corresponding slog.Level given a string

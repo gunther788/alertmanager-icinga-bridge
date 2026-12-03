@@ -513,3 +513,22 @@ func TestPoll_OneServicePerAlertname(t *testing.T) {
 		t.Errorf("want OK without alerts, got %v", svc)
 	}
 }
+
+func TestAlertmanagerClient_UserAgent(t *testing.T) {
+	var got string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("User-Agent")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer ts.Close()
+
+	c := &AlertmanagerClient{HTTP: ts.Client(), UserAgent: "alertmanager-icinga-bridge/0.6.2 (id k8s)"}
+	if _, err := c.Alerts(context.Background(), ts.URL, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if got != "alertmanager-icinga-bridge/0.6.2 (id k8s)" {
+		t.Fatalf("unexpected user agent %q", got)
+	}
+}

@@ -349,3 +349,24 @@ func TestUpdateService_RejectedAttributes(t *testing.T) {
 		t.Fatalf("want the failure from the results, got %v", err)
 	}
 }
+
+func TestUserAgent(t *testing.T) {
+	var got []string
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("User-Agent"))
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer ts.Close()
+
+	cfg := testConfig(ts.URL)
+	_, _ = NewClient(cfg, testLogger()).GetServices(context.Background(), QueryFilter{})
+
+	cfg.UserAgent = config.BuildUserAgent("0.6.2", "k8s")
+	_, _ = NewClient(cfg, testLogger()).GetServices(context.Background(), QueryFilter{})
+
+	want := []string{"alertmanager-icinga-bridge", "alertmanager-icinga-bridge/0.6.2 (id k8s)"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("want %q, got %q", want, got)
+	}
+}

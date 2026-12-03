@@ -343,7 +343,9 @@ sends, for unreachable objects.
 ## Configuration
 
 All flags can also be set with the environment variables shown. The bridge respects `HTTP_PROXY`,
-`HTTPS_PROXY` and `NO_PROXY`.
+`HTTPS_PROXY` and `NO_PROXY`. It identifies itself to the Icinga and Alertmanager APIs with the user agent
+`alertmanager-icinga-bridge/<version> (id <--id>)`, e.g. `alertmanager-icinga-bridge/0.6.2 (id k8s)`, which
+Icinga logs with every request.
 
 ```
 Flags:

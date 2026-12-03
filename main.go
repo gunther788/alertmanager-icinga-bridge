@@ -60,6 +60,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	cfg.UserAgent = config.BuildUserAgent(version, cfg.ID)
+
 	// Create a central context to propagate a shutdown
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -67,7 +69,7 @@ func main() {
 	// Create Icinga Client
 	icingaClient := icinga2.NewClient(cfg, logger)
 
-	logger.Info("Starting alertmanager-icinga-bridge", "version", version, "commit", commit, "component", "main")
+	logger.Info("Starting alertmanager-icinga-bridge", "version", version, "commit", commit, "user_agent", cfg.UserAgent, "component", "main")
 
 	// The cluster and project hosts, read from Icinga
 	inventory := hosts.NewInventory(hosts.Config{
@@ -86,7 +88,7 @@ func main() {
 	listener := api.NewListener(cfg, logger, icingaClient).WithInventory(inventory)
 
 	// Poll the Alertmanagers of the cluster hosts and reconcile Icinga with their active alerts
-	alertmanagers := &poller.AlertmanagerClient{HTTP: &http.Client{
+	alertmanagers := &poller.AlertmanagerClient{UserAgent: cfg.UserAgent, HTTP: &http.Client{
 		Timeout:   20 * time.Second,
 		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: cfg.PollTLSConfig},
 	}}

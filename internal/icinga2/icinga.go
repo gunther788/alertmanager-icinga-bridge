@@ -96,7 +96,7 @@ func (c *Client) Do(req *http.Request, path string) (*http.Response, error) {
 
 		c.logger.Debug(fmt.Sprintf("Calling Icinga API at %s", req.URL), "component", "icinga")
 
-		req.Header.Set("User-Agent", "alertmanager-icinga-bridge")
+		req.Header.Set("User-Agent", c.userAgent())
 		req.Header.Set("Accept", "application/json")
 		req.Header.Set("Content-Type", "application/json")
 
@@ -820,6 +820,15 @@ func readErrorBody(res *http.Response) string {
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 
 	return strings.TrimSpace(string(data))
+}
+
+// userAgent returns the configured user agent
+func (c *Client) userAgent() string {
+	if c.config != nil && c.config.UserAgent != "" {
+		return c.config.UserAgent
+	}
+
+	return config.DefaultUserAgent
 }
 
 // closeBody ensures the body is read and then closed.
